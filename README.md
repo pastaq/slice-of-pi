@@ -124,10 +124,10 @@ maintenance commits refuses rather than inventing a number. Entry titles are com
 type prefix, grouped under Features, Bug fixes and Chores with empty groups omitted, and the GitHub release
 carries the same text.
 
-Publishing currently bootstraps with an `NPM_TOKEN` secret, because npm configures a trusted publisher
-per package and the package has to exist first. Once it does, the workflow drops the token and publishes
-by OIDC through the `id-token: write` permission, and npm generates provenance on its own for a public
-repository. npm requires npm CLI 11.5.1 or later and Node 22.14.0 or higher, so CI uses Node 24.
+Publishing uses npm trusted publishing. The credential is the runner's OpenID Connect id token,
+which npm trades for a one-time publishing token, so no npm secret lives on the repository. npm
+generates provenance itself, and `npm audit signatures` in a project that installs the package shows
+it. Trusted publishing needs npm CLI 11.5.1 or later and Node 22.14.0 or higher, so CI uses Node 24.
 
 Hosts install from npm and `pi update --extensions` keeps them current. A development box links a
 checkout instead, and the managed install and the symlink must never both exist on one host, since that

@@ -11,11 +11,13 @@ name: release
 # and the push are performed by CI on a human trigger, an agent session never
 # does either.
 #
-# Secrets required on the repo: NPM_TOKEN, only for the bootstrap release. npm
-# publishes by OIDC once a trusted publisher is configured on the package, at
-# which point this secret is deleted and the id-token permission above is enough. LEAK_TERMS is optional and holds the private
-# privacy terms as JSON so CI can enforce them too. The commit is authored by the CI identity below
-# and GitHub signs it with its own bot key.
+# No npm secret is used. The credential is the runner's OpenID Connect id token,
+# which npm trades for a one-time publishing token. That needs the id-token
+# permission above, plus a trusted publisher configured on the package at
+# npmjs.com pointing at this repo and this workflow file. LEAK_TERMS is optional
+# and holds the private privacy terms as JSON so CI can enforce them too. The
+# commit is authored by the CI identity below and GitHub signs it with its own
+# bot key.
 
 on:
   workflow_dispatch:
@@ -192,14 +194,40 @@ jobs:
 
       # A credential that cannot publish is the most common way this run fails, so it is checked
       # before anything is written or pushed. whoami prints only the user, never the credential.
-      - name: Check the npm credential
+      # The credential is the OIDC id token the runner mints for this exact run,
+      # tradeable only by this repo, this workflow file and this ref. Check the
+      # channel before writing a changelog commit rather than at publish time.
+      - name: Check the OIDC credential
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          LEGACY_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN is not set on this repository" >&2; exit 1
+          node -e '
+            const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+            const tok = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            if (!url || !tok) {
+              console.error("no OIDC request channel, the workflow needs id-token: write");
+              process.exit(1);
+            }
+            const sep = url.includes("?") ? "&" : "?";
+            fetch(url + sep + "audience=https://registry.npmjs.org", {
+              headers: { Authorization: "Bearer " + tok },
+            })
+              .then((r) => r.json())
+              .then((j) => {
+                if (!j.value) {
+                  console.error("the runner will not mint an id token for npm: " + JSON.stringify(j));
+                  process.exit(1);
+                }
+                console.log("an id token mints for the npm audience, that is the whole credential");
+              })
+              .catch((e) => {
+                console.error("cannot reach the OIDC endpoint: " + e.message);
+                process.exit(1);
+              });
+          '
+          if [ -n "${LEGACY_TOKEN}" ]; then
+            echo "::warning::the NPM_TOKEN repository secret is still set, delete it so no run can publish with a token"
           fi
-          echo "publishing as $(npm whoami)"
 
       - name: Bump the version and write the changelog
         env:
@@ -224,16 +252,33 @@ jobs:
               console.log(`CHANGELOG entry prepended for ${process.env.VERSION}`);
             }
           '
-
-      # Publishing runs before anything is pushed, so a registry rejection leaves no tag and no
-      # release behind, and the retry does not look like a taken version.
+      # Trusted publishing needs no flag, npm detects the OIDC environment and
+      # generates provenance itself for a public repo. Publishing still runs
+      # before anything is pushed, so a rejection leaves no tag lying around.
       - name: Publish to npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DIST_TAG: ${{ github.event.inputs.dist_tag }}
         run: npm publish --access public --tag "${DIST_TAG}"
 
-      # Stage one, the bootstrap. npm creates a trusted publisher per package, so the package has
+      # An absent attestation means the publisher is not configured yet or the
+      # registry lagged. Informational, the version is published either way.
+      - name: Confirm the provenance
+        env:
+          VERSION: ${{ env.VERSION }}
+        run: |
+          node -e '
+            const { execSync } = require("child_process");
+            let doc = {};
+            try {
+              doc = JSON.parse(execSync("npm view pi-slice-of-pi@" + process.env.VERSION + " --json", { encoding: "utf8" }));
+            } catch (e) {
+              console.log("registry does not show " + process.env.VERSION + " yet, check again shortly");
+              process.exit(0);
+            }
+            const att = doc.attestations || (doc.dist && doc.dist.attestations);
+            if (att) console.log("npm published provenance for " + process.env.VERSION);
+            else console.log("::warning::no attestations on " + process.env.VERSION + ", configure the trusted publisher on the package");
+          '
       # to exist before OIDC can publish it, and the token goes away once that publisher is set.
       - name: Commit, tag and push
         env:

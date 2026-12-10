@@ -1,0 +1,9 @@
+{
+  "name": "slice-of-pi",
+  "description": "Dev-path manifest: makes ~/.pi/agent/extensions/slice-of-pi -> this directory loadable as a package while developing. The published version and changelog live in the repository root package.json.",
+  "type": "module",
+  "private": true,
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

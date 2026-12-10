@@ -1,0 +1,7 @@
+# Everything is LF. A CRLF shell stub or TS file breaks the dev path at load time.
+* text=auto eol=lf
+
+# Tag archives skip development-only files. pi's git install clones rather than
+# exports an archive, so a host still receives them and simply never loads them.
+/test/    export-ignore
+*.patch   export-ignore

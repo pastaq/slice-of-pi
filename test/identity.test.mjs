@@ -1,0 +1,484 @@
+// integration test for live server dedup inside the extension
+// mock llama.cpp servers stand in for the fleet, and identity must come from what each server reports on /props, never from provider naming
+// lan_box and lan_box_vpn report identical /props, so they are one physical server with one slot, one lease and one fleet entry
+// other_box reports a different context size, so it is a separate server
+// run with node --experimental-strip-types test/identity.test.mjs
+import http from "node:http";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { fingerprintProps } from "../extension/scoring.ts";
+import { foreignAnnounce, sleep } from "./harness.mjs";
+
+// mirrors the extension's own derivation, a server's identity is a hash of what it reports on /props
+// so every session computes the same id for one box
+const serverId = (props) => `srv-${createHash("sha1").update(fingerprintProps(props)).digest("hex").slice(0, 10)}`;
+
+
+const PROPS_A = {
+  model_path: "/nix/store/aaaa-model/x.gguf",
+  model_alias: "m-thing",
+  model_ftype: "IQ2_S - 2.5 bpw",
+  total_slots: 1,
+  bos_token: "<tool_call>",
+  eos_token: "",
+  default_generation_settings: { n_ctx: 32768 },
+};
+const PROPS_C = { ...PROPS_A, default_generation_settings: { n_ctx: 262144 } };
+
+function mockServer(props) {
+  return new Promise((resolveP) => {
+    const state = { busy: false };
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/props") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(props));
+      } else if (req.url === "/slots") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify([{ id: 0, n_ctx: 1, is_processing: state.busy, speculative: false }]));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    srv.listen(0, "127.0.0.1", () => resolveP({ srv, port: srv.address().port, state }));
+  });
+}
+
+// a foreign pi session announcing a claim on a port inside our scan range
+// rec is read live, so a test can release the claim without deleting the session, which is what really happens
+// unlike a vanished announcer it is seen immediately, since a vanished peer is only dropped after the stale grace
+
+async function main() {
+  const a = await mockServer(PROPS_A);
+  const b = await mockServer(PROPS_A); // same running config, different address
+  const c = await mockServer(PROPS_C); // different running config
+
+  const models = [
+    { provider: "lan_box", id: "alpha.m", name: "Box Model", baseUrl: `http://127.0.0.1:${a.port}/v1` },
+    { provider: "lan_box_vpn", id: "alpha.m", name: "Box Model", baseUrl: `http://127.0.0.1:${b.port}/v1` },
+    { provider: "other_box", id: "alpha.m", name: "Other Box", baseUrl: `http://127.0.0.1:${c.port}/v1` },
+  ];
+
+  process.env.SLICE_OF_PI_PORT = "18890";
+  process.env.SLICE_OF_PI_POLL_MS = "1000";
+  const { default: factory } = await import("../extension/index.ts");
+
+  const handlers = {};
+  const commands = {};
+  const tools = {};
+  const widgets = [];
+  const notes = [];
+  const ctx = {
+    cwd: process.cwd(),
+    hasUI: true,
+    mode: "tui",
+    scopedModels: [],
+    model: models[1], // claim through the TAILNET-ish twin first
+    sessionManager: {
+      getSessionId: () => `mock-id-${process.pid}`,
+      getSessionName: () => "identity mock",
+      getEntries: () => [],
+    },
+    modelRegistry: { getAll: () => models, getApiKeyAndHeaders: async () => ({ ok: false }) },
+    ui: {
+      notify: (msg, kind) => notes.push(String(msg)),
+      setWidget: (_id, lines) => widgets.push(lines.join("\n")),
+      setStatus: () => {},
+      select: async () => undefined,
+      custom: undefined,
+      theme: { fg: (_c, s) => s },
+    },
+  };
+  const pi = {
+    on: (ev, fn) => (handlers[ev] ||= []).push(fn),
+    registerCommand: (n, c) => (commands[n] = c),
+    registerTool: (t) => (tools[t.name] = t),
+    appendEntry: () => {},
+    sendMessage: () => {},
+    setModel: async (m) => {
+      ctx.model = m;
+    },
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+  };
+
+  factory(pi);
+  for (const fn of handlers["session_start"] ?? []) await fn({ reason: "startup" }, ctx);
+
+  // arm the lease through the _vpn named twin, then read our own announcement
+  await commands.lease.handler("set_lease on", ctx);
+  await sleep(3500); // identity refresh + several ticks
+  await commands.rank.handler("", ctx);
+
+  const announcePort = Number(process.env.SLICE_OF_PI_PORT);
+  const announce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+
+  // the announce publishes which build this session runs, so a mixed fleet is visible to peers
+  // diagnosable without any registry
+  const pkg = JSON.parse(await import("node:fs").then((fs) => fs.promises.readFile(new URL("../package.json", import.meta.url), "utf8")));
+  assert.equal(announce.v, pkg.version, `announce reports the installed version (${announce.v} vs package.json ${pkg.version})`);
+  assert.ok(/^\d+\.\d+\.\d+$/.test(announce.v), `semver in the announce: ${announce.v}`);
+
+  const fleet = notes.find((n) => n.startsWith("fleet view")) ?? "";
+  const widget = widgets[widgets.length - 1] ?? "";
+
+  // dedup is derived from the servers, not their names
+  assert.match(fleet, /^fleet view \(.*2 server\(s\) from live fingerprints/, `header counts live servers:\n${fleet}`);
+  const serverLines = fleet.split("\n").filter((l) => /^ {2}\S+\s+(idle|busy|unreachable|error)/.test(l));
+  assert.equal(serverLines.length, 2, `2 physical servers from 3 provider entries, got:\n${fleet}`);
+  assert.match(fleet, /addresses folded into one slot: (lan_box·loopback \+ lan_box_vpn·loopback|lan_box_vpn·loopback \+ lan_box·loopback)/, "both addresses reported as one slot");
+  assert.doesNotMatch(fleet, /other_box.*folded/, "the distinct server is not folded in");
+  assert.match(widget, /fleet: 2\/2 idle/, `widget counts servers, not provider entries: ${widget}`);
+  // the widget line as the human asked for it, our own box's state and this session's lease flag
+  // not a tally of what strangers hold
+  assert.match(widget, /slot: idle/, `widget shows whether the box we are on is free: ${widget}`);
+  assert.match(widget, /\u2691 holding lan_box \u00b7 expiration: \d+ min/, `the flag and the claim read as one merged fragment: ${widget}`);
+  assert.match(widget, /subagents: remote/, "and where subagents may run is on the line: ${widget}");
+  assert.doesNotMatch(widget, /remote claim/, "no claim tally in the status line");
+
+  // the claim is self-describing, what the server runs and what we call it
+  assert.ok(typeof announce.leasingFp === "string" && announce.leasingFp.includes("aaaa-model"), "claim publishes the live fingerprint of the claimed server");
+  assert.equal(announce.leasingName, "lan_box_vpn/alpha.m", "claim publishes this session's own name for the server");
+
+  // one lease identity for both addresses
+  // a content hash, so it is the same id in every session's view whichever address that session uses
+  assert.match(announce.leasing, /^srv-[0-9a-f]{10}\/alpha\.m$/, `lease announced under content-hash server id, got ${announce.leasing}`);
+
+  // claiming via the other address of the same server must yield the same key
+  ctx.model = models[0];
+  await commands.lease.handler("set_lease off", ctx);
+  await commands.lease.handler("set_lease on", ctx);
+  await sleep(1500);
+  const announce2 = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.equal(announce2.leasing, announce.leasing, "LAN address and tailnet address of one server share one lease key");
+
+  // auto-release is on by default
+  // the announce carries what a peer needs to judge the claim without asking us
+  // when we last used the box, and how long we will hold it unused
+  assert.equal(announce.leaseExpired, false, "a fresh claim is not expired");
+  assert.equal(announce.leaseIdleMs, 30 * 60_000, "default idle window is 30 min");
+  assert.equal(typeof announce.leaseActiveAt, "number", "announce carries the last-use timestamp peers judge by");
+
+  // our own lease is never read as somebody else's claim
+  // the announce is reachable from ourselves over loopback and our own tailnet IP
+  // it must be matched on session id, not pid
+  const statusSelf = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(statusSelf.content[0].text, /this session claims lan_box(_vpn)?\/alpha\.m/, `own claim shown by name: ${statusSelf.content[0].text}`);
+  assert.doesNotMatch(statusSelf.content[0].text, /^claimed by others: (?!none)/m, "we are not a foreign holder of our own key");
+
+  // own-slot pass-through, a 1-slot server serving this conversation reads busy because we are generating on it
+  // while our turn is in flight that busy interval is ours
+  // so our own idle-by-attribution slot must be offered
+  await commands.lease.handler("set_lease off", ctx);
+  a.state.busy = true;
+  b.state.busy = true; // same physical box, other address
+  await sleep(1300);
+  const idle = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(idle.content[0].text, /busy .*\u2014 ours only while this session is generating/, "a busy own slot with nothing of ours in flight stays excluded");
+
+  for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx); // our turn starts
+  await sleep(1300);
+  const oursBusy = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  const ownLine = oursBusy.content[0].text.split("\n").find((l) => l.includes("lan_box") && l.includes("score"));
+  assert.ok(ownLine && !ownLine.includes("EXCLUDED"), `own slot passes through while our generation holds it:\n${ownLine}`);
+  assert.match(ownLine, /own slot/, "the price of own-slot work is spelled out, not hidden");
+  assert.match(oursBusy.content[0].text, /subagents: remote/, "fleet_status reports where subagents may run");
+
+  for (const fn of handlers["agent_settled"] ?? []) await fn({ aborted: false }, ctx);
+  await sleep(1300);
+  const settled = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(settled.content[0].text, /busy 1\/1 \u2014 ours only while this session is generating/, "once settled, a busy own slot is excluded again");
+  // own-slot dispatch while a lease is held
+  // the child runs on the server this session is talking on, so our announcement must show that child
+  // or a peer would read our own subagent as a competing holder of the key we lease
+  process.env.SLICE_OF_PI_BIN = new URL("./stub-pi.sh", import.meta.url).pathname;
+  await commands.lease.handler("set_lease on", ctx); // lease held on our own model
+
+  // the own slot is a human setting
+  // with it off, a model asking for it must be refused
+  // the child goes elsewhere or nowhere, never onto our GPU because a tool parameter said so
+  a.state.busy = true;
+  b.state.busy = true; // 1-slot server, occupied by our own turn
+  for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx);
+  const blocked = await tools.fleet_subagent.execute("t", { task: "dig around", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
+  assert.equal(blocked.isError, true, "asking for the own slot while the setting is OFF is refused");
+  assert.match(blocked.content[0].text, /allow_own_slot ignored/, "the refusal says why, got: " + blocked.content[0].text);
+  assert.match(blocked.content[0].text, /human decision/, "and points at who owns the decision");
+  assert.equal(Number((await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json()).subagents), 0, "nothing was spawned on our own server");
+
+  // enable it the way a human would, the /lease menu is TUI-only and this is the same flag
+  // then the own server becomes a legitimate target
+  await commands.lease.handler("subagents local", ctx); // the row in words
+
+  // a leased box is never a dispatch target, including the very box this session leases, because our
+  // own turn holds the only slot on a 1-slot server and a child there would queue behind us forever
+  const leasedTarget = await tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
+  assert.equal(leasedTarget.isError, true, "the box this session leases refuses a child while the lease is live");
+  assert.match(leasedTarget.content[0].text, /never tasked/, "and the refusal says why, got: " + leasedTarget.content[0].text);
+
+  // attribution still has to work, which it does on a box that is ours but not claimed, so the lease
+  // comes off first and the own server becomes a legitimate target again
+  await commands.lease.handler("set_lease off", ctx);
+  // pinned to our own box, this test is about own-slot attribution
+  // not about which box an unpinned dispatch prefers
+  // fit preferring the roomier box is asserted in fit.test.mjs
+  const runPromise = tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
+  await sleep(1500);
+  const during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.ok(Number(during.subagents) >= 1, `announcement reports the running child (subagents=${during.subagents})`);
+  assert.ok(Array.isArray(during.childSids) && during.childSids.length >= 1, `child session id published so peers attribute it to us: ${JSON.stringify(during.childSids)}`);
+  assert.match(during.childSids[0], /^pi-.*-child-/, "child id carries our lineage (own session id + child marker)");
+  const res = await runPromise;
+  assert.equal(res.isError, false, `own-slot subagent completed: ${res.content?.[0]?.text}`);
+  assert.match(res.content[0].text, /OWN SLOT/, "result states it ran on this session's own slot");
+  assert.match(res.content[0].text, /child done/, "the child's output came back");
+  const after = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.equal(Number(after.subagents), 0, "child count released when the child exits");
+  assert.deepEqual(after.childSids ?? [], [], "no stale child ids left published");
+  // the ownslot alias is gone, subagents is the only spelling, and a stale alias must not silently work
+  const aliasFrom = notes.length; // snapshot, do not clear, earlier notes are asserted later
+  const beforeAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(beforeAlias.content[0].text, /subagents: local\+remote/, "fleet_status reports the flag before the alias attempt");
+  await commands.lease.handler("ownslot off", ctx);
+  assert.match(notes.slice(aliasFrom).join(" | "), /takes set_lease \| sends \| subagents/, "ownslot is refused as an unknown argument");
+  const afterAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(afterAlias.content[0].text, /subagents: local\+remote/, "and the refusal changed nothing");
+  await commands.lease.handler("subagents remote", ctx); // turn it off the only way that exists
+
+  a.state.busy = false;
+  b.state.busy = false;
+
+  // lease gate, only local-network models may be claimed
+  // a cloud or API model is a shared account and not a shared GPU
+  // letting anyone claim the API model a session is talking on would lock that user out with nothing to migrate to
+  const cloud = { provider: "anthropic", id: "claude-x", name: "Cloud", baseUrl: "https://api.anthropic.com/v1" };
+  models.push(cloud);
+  await commands.lease.handler("set_lease off", ctx); // start from a clean slate, nothing claimed
+  ctx.model = cloud;
+  const gateFrom = notes.length;
+  await commands.lease.handler("set_lease on", ctx);
+  const gateMsg = notes.slice(gateFrom).join(" | ");
+  assert.match(gateMsg, /Unable to lease anthropic\/claude-x — .* is not one of our machines/, `a cloud model must not be claimable: ${gateMsg}`);
+  const gateAnnounce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.equal(gateAnnounce.leasing, null, "a refused lease is not announced to the tailnet");
+  assert.equal(ctx.model.provider, "anthropic", "refusing the lease does not move us off our model");
+
+  // the lease follows the box this session stands on, so moving off a claimed box releases it
+  // a move onto a cloud model takes no claim, it drops the one we held and announces nothing held
+  // the flag stays on, so moving back onto a claimable box picks a claim up again by itself
+  {
+    await commands.lease.handler("set_lease off", ctx);
+    ctx.model = models[0]; // lan_box, claimable
+    const armFrom = notes.length;
+    await commands.lease.handler("set_lease on", ctx);
+    assert.match(notes.slice(armFrom).join(" | "), /now exclusively yours/, "armed on the local box");
+    const fetchAnnounce = () => fetch(`http://127.0.0.1:${announcePort}/lease`).then((r) => r.json());
+    const heldKey = (await fetchAnnounce()).leasing;
+    assert.ok(heldKey && heldKey.endsWith("/alpha.m"), `the claim is published: ${heldKey}`);
+    const heldStatusFrom = notes.length;
+    await commands.lease.handler("status", ctx);
+    assert.match(
+      notes.slice(heldStatusFrom).join(" | "),
+      /⚑ holding lan_box · expiration: \d+ min/,
+      "status carries the flag and the claim as one merged line",
+    );
+
+    // pi applies a built-in selection itself and then fires model_select, the path that
+    // used to drag the claim along onto whatever model we landed on
+    for (const fn of handlers["model_select"] ?? []) await fn({ model: cloud, previousModel: models[0] }, ctx);
+    ctx.model = cloud;
+    await sleep(1200);
+    const after = await fetchAnnounce();
+    assert.equal(after.leasing, null, `moving off a claimed box must release the claim: ${after.leasing}`);
+    assert.equal(after.leasingName ?? null, null, "no claim name survives the move either");
+    assert.match(notes.slice(armFrom).join(" | "), /lease released/, "the move reports the release");
+    const w = widgets[widgets.length - 1] ?? "";
+    assert.doesNotMatch(w, /holding /, `nothing is held after the move: ${w}`);
+    const stFrom = notes.length;
+    await commands.lease.handler("status", ctx);
+    assert.match(notes.slice(stFrom).join(" | "), /lease: none/, "the flag stays on with no box here to hold");
+
+    // moving onto a claimable box takes it without being asked again
+    const otherLeasable = models[2]; // other_box
+    for (const fn of handlers["model_select"] ?? []) await fn({ model: otherLeasable, previousModel: cloud }, ctx);
+    ctx.model = otherLeasable;
+    await sleep(1200);
+    const moved = await fetchAnnounce();
+    assert.ok(moved.leasing && moved.leasing.endsWith("/alpha.m"), `a claimable box is claimed on arrival: ${moved.leasing}`);
+    assert.notEqual(moved.leasing, heldKey, `and it is the new box, not the one we left: ${moved.leasing}`);
+
+    await commands.lease.handler("set_lease off", ctx);
+    ctx.model = cloud;
+    await sleep(300);
+  }
+
+  // once released, the flag is what changes in the status line, not a tally of claims held by others
+  {
+    const w = widgets[widgets.length - 1] ?? "";
+    assert.match(w, /lease: off/, `a released lease reads off: ${w}`);
+  }
+
+  // eviction, a foreign session claims the model we are talking on while we hold nothing
+  // the victim must compact first, since the summary is written by the model that already has the context
+  // then migrate to the next-best fitting local model
+  // it must never keep generating on a model it no longer owns
+  await commands.lease.handler("set_lease off", ctx);
+  ctx.model = models[0]; // lan_box, currently unclaimed
+  const stolenKey = announce.leasing; // srv-…/alpha.m, the key both addresses share
+  const thiefRec = {
+    sessionId: "pi-thief-4242",
+    pid: 4242,
+    hostname: "elsewhere",
+    label: "thief session",
+    cwd: "/tmp",
+    model: stolenKey,
+    leasing: stolenKey,
+    leasingFp: fingerprintProps(PROPS_A), // self-describing, which server it claims
+    leasingName: "lan_box/alpha.m",
+    subagents: 0,
+    ts: new Date().toISOString(),
+    port: 18891,
+  };
+  const thief = await foreignAnnounce(18891, () => thiefRec);
+  let compacted = 0;
+  let compactInstructions = "";
+  ctx.compact = (opts) => {
+    compacted++;
+    compactInstructions = String(opts?.customInstructions ?? "");
+    setTimeout(() => opts?.onComplete?.({}), 30);
+  };
+  ctx.isIdle = () => true;
+  const evictFrom = notes.length;
+  await sleep(3500); // two poll ticks, discover the claim, then flee
+  const evictMsgs = notes.slice(evictFrom).join(" | ");
+  assert.equal(compacted, 1, "the evicted session compacts before switching models");
+  assert.match(compactInstructions, /survives a switch to a different model/, "compaction is told WHY (it must survive the move)");
+  assert.match(evictMsgs, /elsewhere/, `the holder is named: ${evictMsgs}`);
+  assert.match(evictMsgs, /evicted from lan_box\/alpha\.m/, "the move is reported in names");
+  assert.match(evictMsgs, /migrated to other_box\/alpha\.m/, `next-best free server picked: ${evictMsgs}`);
+  assert.equal(ctx.model.provider, "other_box", `we are off the stolen model, on ${ctx.model.provider}`);
+  const postAnnounce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.equal(postAnnounce.leasing, null, "an eviction does not quietly claim the new model for us");
+  await sleep(2500);
+  assert.equal(compacted, 1, "the same claim never triggers a second eviction");
+
+  // the holder releasing is what ends the eviction pressure
+  // the record is still there, so the claim disappears on the next poll
+  // a crashed peer instead survives a stale grace, deliberately
+  thiefRec.leasing = null;
+  await sleep(1500);
+  const releasedMsgs = notes.slice(evictFrom).join(" | ");
+  assert.equal(compacted, 1, `releasing the claim does not send us fleeing again: ${releasedMsgs}`);
+
+  const human = notes.filter((n) => n.includes("srv-")).concat(statusSelf.content[0].text.includes("srv-") ? ["fleet_status leaked a hash id"] : []);
+  assert.equal(human.length, 0, `user-visible messages must show names, not hash ids: ${human.join(" | ")}`);
+  assert.match(fleet, /lan_box|other_box/, "fleet output uses provider names");
+
+  // claim by name, /lease set_lease with a provider/model claims it and moves this session onto it
+  // the claim is set before the switch so our own guard does not bounce it
+  // that is how you take a box a rival still holds
+  await commands.lease.handler("set_lease off", ctx);
+  ctx.model = models[0];
+  await commands.lease.handler("set_lease on other_box/alpha.m", ctx);
+  assert.equal(ctx.model.provider, "other_box", "the session moved onto the named model");
+  const byName = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  assert.match(byName.leasing, /\/alpha\.m$/, `claim announced for the named model: ${byName.leasing}`);
+  const nameStatus = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
+  assert.match(nameStatus.content[0].text, /this session claims other_box\/alpha\.m/, "and it is reported by name");
+  await commands.lease.handler("set_lease off", ctx);
+  await commands.lease.handler("set_lease on nosuch/thing", ctx);
+  assert.match(notes[notes.length - 1], /no model named "nosuch\/thing"/, "an unresolvable name is refused, not guessed");
+  assert.equal(notes.filter((n) => n.includes("srv-")).length, 0, "the new paths still speak in names");
+
+  // a peer's claim under either address name blocks selection here
+  const other = { provider: "lan_box", id: "alpha.m", name: "Box Model", baseUrl: `http://127.0.0.1:${a.port}/v1` };
+  const prev = { provider: "other_box", id: "alpha.m", name: "Other Box", baseUrl: `http://127.0.0.1:${c.port}/v1` };
+  // pi applies the selection itself then fires model_select, nothing is claimed here, so the guard must leave it alone
+  ctx.model = other;
+  for (const fn of handlers["model_select"] ?? []) await fn({ model: other, previousModel: prev }, ctx);
+  assert.equal(ctx.model.provider, "lan_box", "unclaimed selection stands");
+  thief.close();
+
+  // auto ranking, the session ranks the fleet when it starts and again when a server comes back online
+  // nobody has to ask
+  // the notice says which slot is now the best free one
+  const startRank = notes.find((n) => n.startsWith("slice-of-pi: fleet ranked")) ?? "";
+  assert.match(startRank, /\(session start\)/, `session_start ranks the fleet: ${startRank}`);
+  assert.match(startRank, /best free slot \S+  score \d+/, `the notice names the pick and its score: ${startRank}`);
+
+  assert.equal(notes.filter((n) => n.includes("came back online")).length, 0, "nothing is 'back online' while everything is up");
+  c.srv.close(); // other_box goes dark
+  await sleep(2500); // a tick notices it unreachable
+  assert.equal(notes.filter((n) => n.includes("came back online")).length, 0, "going dark is not coming back");
+  c.srv.listen(c.port, "127.0.0.1"); // and answers again
+  await sleep(3000); // the tick that sees it alive re-ranks
+  const back = notes.filter((n) => n.includes("came back online")).join(" | ");
+  assert.match(back, /other_box came back online/, `a host returning re-ranks: ${back}`);
+  assert.match(back, /fleet ranked/, "and it is a ranking notice");
+  assert.match(back, /best free slot \S+  score \d+/, `naming the best free slot: ${back}`);
+
+  // /lease status, the flags, the claim and the ranking in one report
+  await commands.lease.handler("status", ctx);
+  const stt = notes[notes.length - 1];
+  assert.match(stt, /lease: off/, `status reports the lease: ${stt}`);
+  assert.doesNotMatch(stt, /holding /, "and reports no claim");
+  assert.match(stt, /auto-release: on \u2014 a lease unused for 30 min goes back/, "and the idle policy with its window");
+  assert.match(stt, /subagents: remote —/, "and where subagents may run");
+  assert.match(stt, /ranked \d\d:\d\d \(/, "and when the fleet was last ranked, and why");
+  assert.doesNotMatch(stt, /srv-/, "status speaks in names, not hashes");
+
+  // /models with a provider/model picks by name
+  // claimed elsewhere is refused with the holder named and the takeover spelled out, free means selected
+  thiefRec.leasing = `${serverId(PROPS_C)}/alpha.m`;
+  thiefRec.leasingFp = fingerprintProps(PROPS_C); // self-describing, WHICH server
+  thiefRec.leasingName = "other_box/alpha.m";
+  await new Promise((r) => thief.listen(18891, "127.0.0.1", r));
+  await sleep(1500);
+  const pickFrom = notes.length;
+  await commands.models.handler("other_box/alpha.m", ctx);
+  const refused = notes.slice(pickFrom).join(" | ");
+  assert.match(refused, /other_box\/alpha\.m is claimed by/, `a claimed name is refused: ${refused}`);
+  assert.ok((refused.split(" | ").find((n) => n.includes("is claimed by")) ?? "").length <= 140, `the refusal stays short: ${refused}`);
+  assert.match(refused, /thief session|elsewhere/, "and the holder is named");
+  assert.match(refused, /\/lease set_lease other_box\/alpha\.m/, "and it says how to take the box over");
+  assert.equal(ctx.model.provider, "lan_box", "a refused pick does not move the session");
+  thiefRec.leasing = null;
+  await sleep(1500);
+  await commands.models.handler("other_box/alpha.m", ctx);
+  assert.equal(ctx.model.provider, "other_box", "once it is free, naming it selects it with no picker");
+  await commands.models.handler("nosuch/thing", ctx);
+  assert.match(notes[notes.length - 1], /no model named "nosuch\/thing"/, "an unknown name is refused, not guessed");
+  thief.close();
+
+  assert.equal(notes.filter((n) => n.includes("srv-")).length, 0, "every path still speaks in names, including the new ones");
+  // a peer's raw fingerprint is model paths and quant details from their machine
+  // nothing like that may reach user-visible text, however the peer publishes it
+  thiefRec.leasing = `${fingerprintProps(PROPS_C)}/alpha.m`; // deliberately malformed
+  thiefRec.leasingFp = fingerprintProps(PROPS_C);
+  await sleep(1500);
+  // a peer publishing a malformed claim key, a raw fingerprint where the server id belongs
+  // must be rendered by the name it publishes
+  // and its server details such as model paths, quant and tokens must never reach the screen
+  ctx.model = models[0]; // stay on the unclaimed box while we probe this
+  await new Promise((r) => thief.listen(18891, "127.0.0.1", r));
+  thiefRec.leasing = `${fingerprintProps(PROPS_C)}/alpha.m`;
+  thiefRec.leasingFp = fingerprintProps(PROPS_C);
+  await sleep(2000);
+  await commands.rank.handler("", ctx);
+  const rankOut = notes[notes.length - 1];
+  assert.match(rankOut, /other_box\/alpha\.m/, `a malformed claim is shown by name: ${rankOut.split("\n").find((l) => l.startsWith("claims"))}`);
+  const leaky = notes.filter((n) => n.includes("/nix/store") || n.includes("IQ2_S") || n.includes("tool_call"));
+  assert.equal(leaky.length, 0, `a peer's fingerprint leaked into user-visible text: ${leaky.slice(0, 2).join(" | ")}`);
+  assert.match(rankOut, /EXCLUDED|excluded|other_box/, "and the claim still keys the slot it blocks");
+  thiefRec.leasing = null;
+  thief.close();
+
+  a.srv.close();
+  b.srv.close();
+  c.srv.close();
+  console.log("identity.test.mjs: all assertions passed (live-derived dedup, shared lease key, name rendering)");
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error("FAIL:", e.message);
+  process.exit(1);
+});

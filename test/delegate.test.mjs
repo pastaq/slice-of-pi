@@ -1,0 +1,273 @@
+// delegation, the doctrine reaches the prompt and the queue runs itself
+// the advantage of this plugin is free boxes, so a model must be told to use them without being asked,
+// and work a human queued must start on its own the moment a slot frees
+// run with node --experimental-strip-types test/delegate.test.mjs
+import http from "node:http";
+import { createHash } from "node:crypto";
+import { fingerprintProps } from "../extension/scoring.ts";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { foreignAnnounce, sleep } from "./harness.mjs";
+
+const STUB = fileURLToPath(new URL("./stub-pi.sh", import.meta.url));
+
+const PROPS_A = {
+  model_path: "/nix/store/delegate-a/Model-Alpha-IQ4_K_M.gguf",
+  model_alias: "alpha",
+  model_ftype: null,
+  total_slots: 1,
+  bos_token: "x",
+  eos_token: "",
+  default_generation_settings: { n_ctx: 262144 },
+};
+const PROPS_B = { ...PROPS_A, model_path: "/nix/store/delegate-b/Model-Beta-Q4_K_M.gguf" };
+
+function mockServer(props) {
+  const state = { busy: false };
+  return new Promise((resolveP) => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/props") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(props));
+      } else if (req.url === "/slots") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify([{ id: 0, n_ctx: 1, is_processing: state.busy, speculative: false }]));
+      } else res.writeHead(404).end();
+    });
+    srv.listen(0, "127.0.0.1", () => resolveP({ srv, port: srv.address().port, state }));
+  });
+}
+
+
+const freshOpts = () => ({
+  sections: {},
+  toolGuidelines: {},
+  promptGuidelines: [],
+  selectedTools: [],
+  hiddenTools: [],
+  toolSnippets: {},
+  appendSystemPrompt: "base prompt",
+  contextFiles: [],
+  skills: [],
+});
+
+async function main() {
+  const a = await mockServer(PROPS_A);
+  const b = await mockServer(PROPS_B);
+  const boxA = { provider: "box_a", id: "alpha.m", name: "Alpha", baseUrl: `http://127.0.0.1:${a.port}/v1` };
+  const boxB = { provider: "box_b", id: "beta.m", name: "Beta", baseUrl: `http://127.0.0.1:${b.port}/v1` };
+  const cloud = { provider: "cloud_api", id: "model-x", name: "Cloud", baseUrl: "https://api.cloud.example/v1" };
+  const models = [boxA, boxB];
+
+  process.env.SLICE_OF_PI_PORT = "18870";
+  process.env.SLICE_OF_PI_POLL_MS = "700";
+  process.env.SLICE_OF_PI_BIN = STUB; // a stub pi, no model and no network, it just holds a slot and prints
+  const { default: factory } = await import("../extension/index.ts");
+
+  const handlers = {};
+  const commands = {};
+  const tools = {};
+  const widgets = [];
+  const notes = [];
+  const sent = [];
+  const ctx = {
+    cwd: process.cwd(),
+    hasUI: true,
+    mode: "tui",
+    scopedModels: [],
+    model: boxA,
+    sessionManager: { getSessionId: () => `delegate-mock-${process.pid}`, getSessionName: () => "delegate mock", getEntries: () => [] },
+    modelRegistry: { getAll: () => models, getApiKeyAndHeaders: async () => ({ ok: false }) },
+    compact: (opts) => setTimeout(() => opts?.onComplete?.({}), 10),
+    isIdle: () => true,
+    ui: {
+      notify: (m, kind) => notes.push(String(m)),
+      setWidget: (_id, lines) => widgets.push(lines.join("\n")),
+      setStatus: () => {},
+      select: async () => undefined,
+      custom: undefined,
+      theme: { fg: (_c, s) => s },
+    },
+  };
+  const pi = {
+    on: (ev, fn) => (handlers[ev] ||= []).push(fn),
+    registerCommand: (n, c) => (commands[n] = c),
+    registerTool: (t) => (tools[t.name] = t),
+    appendEntry: () => {},
+    sendMessage: (m) => sent.push(m),
+    setModel: async (m) => { ctx.model = m; },
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+  };
+  factory(pi);
+  for (const fn of handlers["session_start"] ?? []) await fn({ reason: "startup" }, ctx);
+
+  // 0, turn one already has live state, session_start awaits the first poll rather than the doctrine guessing
+  const turnOne = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "first prompt", systemPrompt: "base", systemPromptOptions: turnOne }, ctx);
+  assert.match(turnOne.sections.fleet ?? "", /Idle and unclaimed right now/, `the first prompt is served with polled state, got: ${turnOne.sections.fleet}`);
+  await sleep(1700); // identity and slot state settle
+
+  // 1, the doctrine reaches the system prompt, as its own section, before the model is asked anything
+  let opts = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "look into this", systemPrompt: "base prompt", systemPromptOptions: opts }, ctx);
+  const doctrine = opts.sections.fleet ?? "";
+  assert.ok(doctrine, "a fleet section is added to the system prompt every turn");
+  assert.match(doctrine, /yours to spend/, "it says the fleet belongs to the model to use");
+  assert.match(doctrine, /The cost is reasoning, not tool calls/, "and states what actually costs, so cheap local I/O stays local");
+  assert.match(doctrine, /without waiting to be asked/, "and says to delegate unprompted");
+  assert.match(doctrine, /fleet_subagent/, "naming the way to spend one idle slot");
+  assert.match(doctrine, /fleet_batch/, "naming the cheap way to fan many steps out");
+  assert.match(doctrine, /Idle and unclaimed right now, [12] of them/, "with live counts, got: " + doctrine);
+  assert.match(doctrine, /ctx \d+k/, "and what each free box can hold");
+  assert.match(doctrine, /never run on this session's own box/, "while holding the own-slot policy line");
+  assert.ok((opts.toolGuidelines.fleet_subagent ?? []).length, "the delegation rule also sits with the tool rules");
+
+  // 2, the tool text invites rather than apologises
+  const desc = tools.fleet_subagent.description;
+  assert.match(desc, /Default to this for delegable work/, "the description leads with preference");
+  assert.match(desc, /Reach for it without being asked/, "and names unprompted use as the norm");
+  assert.doesNotMatch(desc, /Do not use it for simple direct reads/, "the old discouragement is gone");
+  assert.match(tools.fleet_subagent.promptSnippet, /prefer it over local grinding/, "the one-line snippet pushes the same way");
+
+  // 3, when nothing is free the doctrine says so and stops advertising boxes
+  a.state.busy = true;
+  b.state.busy = true;
+  await sleep(1200);
+  opts = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "look into this", systemPrompt: "base", systemPromptOptions: opts }, ctx);
+  assert.match(opts.sections.fleet, /Nothing is idle/, "a saturated fleet is reported as saturated");
+  assert.doesNotMatch(opts.sections.fleet, /box_a\/alpha/, "and no busy box is offered as a target");
+
+  // 4, a session with no fleet in view gets no section at all, so nothing is added for other people's setups
+  const saved = models.splice(0, models.length, cloud);
+  await sleep(900);
+  opts = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: opts }, ctx);
+  assert.ok(!("fleet" in opts.sections), "no fleet, no section, got: " + JSON.stringify(Object.keys(opts.sections)));
+  models.splice(0, models.length, ...saved);
+  await sleep(900);
+
+  // 5, a queued task waits while every box is busy, then starts itself with no prompt and no tool call
+  a.state.busy = true;
+  b.state.busy = true;
+  await sleep(1200);
+  await commands.lease.handler("queue read the changelog and summarise it", ctx);
+  assert.match(notes.at(-1), /queued #1/, "the human gets an id back");
+  assert.match(widgets.at(-1), /queue: 1 waiting/, "the status line shows the wait");
+  await sleep(1600);
+  assert.equal(sent.length, 0, "nothing ran while every box was busy");
+
+  b.state.busy = false; // another box frees itself, nobody tells this session, box_a is ours and off limits
+  const freedAt = Date.now();
+  while (!sent.length && Date.now() - freedAt < 20000) await sleep(400);
+  assert.ok(sent.length, "the queued task started on its own when the slot freed");
+  assert.ok(Date.now() - freedAt < 15000, `it started within a poll or two, after ${Date.now() - freedAt}ms`);
+  assert.equal(sent[0].customType, "fleet-queue-result", "the result comes back as its own message type");
+  assert.match(sent[0].content, /\[queued task #1 · box_b\/beta\.m/, "and names the other box it ran on, never the one we talk to");
+  assert.match(sent[0].content, /child done/, "the child's output is delivered");
+
+  // 6, two queued tasks take two boxes rather than both aiming at the one still reporting idle
+  // this session moves to an API model first, so neither fleet box is "ours" and both are eligible
+  await pi.setModel(cloud);
+  a.state.busy = false;
+  b.state.busy = false;
+  await sleep(1200);
+  const before = sent.length;
+  await commands.lease.handler("queue first independent task", ctx);
+  await commands.lease.handler("queue second independent task", ctx);
+  const bothAt = Date.now();
+  while (sent.length < before + 2 && Date.now() - bothAt < 25000) await sleep(400);
+  assert.equal(sent.length, before + 2, "both queued tasks ran");
+  const boxes = sent.slice(before).map((m) => /queued task #\d+ · (\S+)/.exec(m.content)?.[1]);
+  assert.equal(new Set(boxes).size, 2, `two queued tasks took two different boxes, got ${boxes.join(" and ")}`);
+
+  // 7, a box another session claims is never used for queued work
+  const fpB = fingerprintProps(PROPS_B);
+  const keyB = `srv-${createHash("sha1").update(fpB).digest("hex").slice(0, 10)}/beta.m`;
+  const thief = await foreignAnnounce(18871, () => ({
+    sessionId: "pi-thief-queue",
+    v: "0.1.0",
+    pid: 4242,
+    hostname: "elsewhere",
+    label: "thief",
+    cwd: "/tmp",
+    model: "model-x",
+    modelName: "Model X",
+    leasing: keyB,
+    leasingFp: fpB,
+    leasingName: "box_b/beta.m",
+    leaseActiveAt: new Date().toISOString(),
+    leaseIdleMs: 1800000,
+    leaseExpired: false,
+    subagents: 0,
+    childSids: [],
+    ts: new Date().toISOString(),
+    port: 18871,
+  }));
+  // the claim names box_b by fingerprint through a live peer record, so it must be excluded
+  await sleep(1400);
+  const claimedBefore = sent.length;
+  await commands.lease.handler("queue a task that must avoid the claimed box", ctx);
+  const avoidAt = Date.now();
+  while (sent.length < claimedBefore + 1 && Date.now() - avoidAt < 20000) await sleep(400);
+  assert.ok(sent.length >= claimedBefore + 1, "the task ran");
+  const ranOn = /queued task #\d+ · (\S+)/.exec(sent.at(-1).content)?.[1] ?? "";
+  assert.match(ranOn, /^box_a\//, `queued work avoided the box another session claims, got ${ranOn}`);
+  await new Promise((r) => thief.close(r));
+
+  // 8, listing and clearing are the same argument, and a cleared queue starts nothing
+  await commands.lease.handler("queue", ctx);
+  assert.match(notes.at(-1), /queue \(\d+\)|queue is empty/, "a bare queue lists");
+  await commands.lease.handler("queue clear", ctx);
+  assert.match(notes.at(-1), /queue cleared/, "clear says so");
+  const clearedCount = sent.length;
+  await sleep(1600);
+  assert.equal(sent.length, clearedCount, "a cleared queue runs nothing");
+
+  // 9, one fan-out call covers many steps and never puts two children on one box
+  const batch = await tools.fleet_batch.execute("t", { tasks: [{ task: "summarise file one" }, { task: "summarise file two" }, { task: "summarise file three" }] }, undefined, undefined, ctx);
+  const ran = batch.details?.ran ?? [];
+  assert.ok(ran.length >= 1, "the batch ran what it could, got " + JSON.stringify(batch.details));
+  assert.equal(new Set(ran.map((r) => `${r.provider}/${r.model}`)).size, ran.length, "each child got its own box");
+  assert.match(batch.content[0].text, /ran in parallel/, "it says the work ran together");
+  if (ran.length < 3) assert.match(batch.content[0].text, /not run for want of a free slot/, "and admits what it could not place");
+
+  // 10, a box this session leases is never tasked, and the doctrine says so before a model has to ask
+  // the lease follows the box this session stands on, so stand on a claimable one rather than the cloud
+  const modelBefore = ctx.model;
+  ctx.model = boxA;
+  await commands.lease.handler("subagents local", ctx);
+  await commands.lease.handler("set_lease on", ctx);
+  const leaseNow = (await tools.fleet_status.execute("t", {}, undefined, undefined, ctx)).content[0].text;
+  assert.match(leaseNow, /this session claims box_a/, "the case is not vacuous, the lease is armed on box_a, got " + leaseNow.split("\n").find((l) => l.includes("this session claims")));
+  const leasedRun = await tools.fleet_batch.execute("t", { tasks: [{ task: "read one file and report what it holds" }] }, undefined, undefined, ctx);
+  const picked = leasedRun.details?.ran ?? [];
+  assert.ok(picked.length >= 1, "the fan-out still ran somewhere, got " + JSON.stringify(leasedRun.details));
+  assert.ok(!picked.some((r) => r.provider === "box_a"), "a fan-out never lands on the box this session leases, picked " + JSON.stringify(picked));
+  opts = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: opts }, ctx);
+  assert.match(opts.sections.fleet, /never tasked/, "the doctrine names that box as off limits, got " + opts.sections.fleet);
+  await commands.lease.handler("set_lease off", ctx);
+  await commands.lease.handler("subagents remote", ctx);
+  ctx.model = modelBefore;
+
+  // 11, the doctrine names the queue, so the model knows queued work exists without being told
+  a.state.busy = false;
+  await commands.lease.handler("queue a task the doctrine should mention", ctx);
+  opts = freshOpts();
+  for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: opts }, ctx);
+  assert.match(opts.sections.fleet, /Queue, \d+ human task/, "the section reports the queue, got: " + opts.sections.fleet);
+  await commands.lease.handler("queue clear", ctx);
+
+  a.srv.close();
+  b.srv.close();
+  http.globalAgent.destroy?.();
+  console.log("delegate.test.mjs: all assertions passed (doctrine in prompt, tool invites, saturation is honest, no fleet no section, queue self-starts, one box per task, claims avoided, listing)");
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error("FAIL:", e.message);
+  console.error((e.stack || "").split("\n").slice(1, 4).join("\n"));
+  process.exit(1);
+});

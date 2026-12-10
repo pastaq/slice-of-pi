@@ -238,7 +238,7 @@ async function main() {
   const beforeAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
   assert.match(beforeAlias.content[0].text, /subagents: local\+remote/, "fleet_status reports the flag before the alias attempt");
   await commands.lease.handler("ownslot off", ctx);
-  assert.match(notes.slice(aliasFrom).join(" | "), /takes set_lease \| sends \| subagents/, "ownslot is refused as an unknown argument");
+  assert.match(notes.slice(aliasFrom).join(" | "), /takes set_lease \| subagents/, "ownslot is refused as an unknown argument");
   const afterAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
   assert.match(afterAlias.content[0].text, /subagents: local\+remote/, "and the refusal changed nothing");
   await commands.lease.handler("subagents remote", ctx); // turn it off the only way that exists

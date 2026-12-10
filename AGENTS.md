@@ -108,9 +108,9 @@ cannot be unstored, only rewritten.
   poll, and moves when a box frees. Cloud and API models are never landing spots.
 - Nothing spawns on its own. The three spawn paths are `fleet_subagent`, `fleet_batch`, and `/lease dispatch`
   when a human types, and the queue self-starts queued work when a slot frees without ever inventing a task.
-- A parked session holds the human's prompts back with a note, slash commands always pass, and
-  `/lease sends allow` releases that. The departure memory is forgotten when the claim ends, so a later claim by
-  the same session is judged afresh.
+- A parked session never sends the human's prompts, there is no flag that releases the hold, the park is
+  itself the answer. Slash commands always pass, and the departure memory is forgotten when the claim ends, so a
+  later claim by the same session is judged afresh.
 - Eviction detected mid-turn is deferred to `agent_settled`, which then chooses between moving and parking and
   must never drop it.
 - Delegation is stated every turn and never enforced by refusing local work, since the cost is reasoning rather

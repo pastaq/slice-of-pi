@@ -236,8 +236,6 @@ export default function (pi: ExtensionAPI) {
 
   let leasingEnabled = false; // lease flag from /lease, persisted per session
   let ownSlot = false; // own-slot subagent flag from /lease, persisted per session, default off
-  // a parked session holds its own prompts back instead of queueing them behind the holder
-  let holdSends = true;
   let heldKey: string | undefined; // key we claim while leasingEnabled
   let heldProvider: string | undefined; // provider name we claim through, for fingerprint publishing
   let heldModelId: string | undefined; // model id of the claim, so the key survives a registry refresh
@@ -1765,7 +1763,7 @@ export default function (pi: ExtensionAPI) {
       lines.push(
         `subagents: ${ownSlot ? "local+remote — this session's own server is a valid target" : "remote — human setting, subagents run on other machines only, allow_own_slot cannot open this and only the user sets it in /lease"}`,
       );
-      if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back unless the human set /lease sends allow`);
+      if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back, nothing is sent while parked`);
       lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
       // where a live conversation would land if it moved, fit of window capacity and how close the weights are
       // availability is the gate, so this never suggests a busy box
@@ -1938,7 +1936,6 @@ export default function (pi: ExtensionAPI) {
       enabled: leasingEnabled,
       ownSlot,
       autoRelease,
-      holdSends,
       leaseIdleMin: Math.round(leaseIdleMs / 60_000),
     });
   }
@@ -2136,16 +2133,6 @@ export default function (pi: ExtensionAPI) {
     renderWidget();
   }
 
-  function setHoldSendsFor(ctx: ExtensionCommandContext, on: boolean): void {
-    holdSends = on;
-    persistFlags();
-    ctx.ui.notify(
-      `slice-of-pi: while parked, prompts are ${on ? "held back with a note, nothing is sent to a box somebody else holds" : "allowed through, they queue behind whoever holds that box"}`,
-      "info",
-    );
-    renderWidget();
-  }
-
   // the subagents row in words, local lets this box run them too, remote keeps them off it
   function subagentFlagFrom(arg: string, current: boolean): boolean {
     if (arg === "local" || arg === "local+remote") return true;
@@ -2182,7 +2169,7 @@ export default function (pi: ExtensionAPI) {
   // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
   pi.registerCommand("lease", {
     description:
-      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · sends [hold|allow] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · status",
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · status",
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const raw = args.trim();
@@ -2207,12 +2194,6 @@ export default function (pi: ExtensionAPI) {
             }
             await setLeaseFor(ctx, true, target);
           }
-          return;
-        }
-        if (which === "sends" || which === "hold") {
-          // /lease sends hold | allow, on and off work too
-          const on = lower === "hold" || lower === "on" ? true : lower === "allow" || lower === "off" ? false : holdSends;
-          setHoldSendsFor(ctx, on);
           return;
         }
         if (which === "subagents") {
@@ -2273,7 +2254,7 @@ export default function (pi: ExtensionAPI) {
           leaseStatus(ctx);
           return;
         }
-        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | sends | subagents | autolease | queue | dispatch | status — got "${head}"`, "error");
+        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | subagents | autolease | queue | dispatch | status — got "${head}"`, "error");
         return;
       }
 
@@ -2299,12 +2280,6 @@ export default function (pi: ExtensionAPI) {
               values: [],
             };
         const items: SettingItem[] = [leaseItem,
-          {
-            id: "sends",
-            label: "Sends while parked · hold them back",
-            currentValue: holdSends ? "held" : "allowed",
-            values: ["held", "allowed"],
-          },
           {
             id: "subagents",
             label: "Subagents · where they may run",
@@ -2344,8 +2319,6 @@ export default function (pi: ExtensionAPI) {
                 const item = items.find((i) => i.id === "lease");
                 if (item) item.currentValue = r.code === "off-network" ? theme.fg("dim", NOT_AVAILABLE) : "disabled";
               }
-            } else if (id === "sends") {
-              setHoldSendsFor(ctx, newValue === "held");
             } else if (id === "subagents") {
               setOwnSlotFor(ctx, newValue === "local+remote");
             } else if (id === "autolease") {
@@ -2396,7 +2369,6 @@ export default function (pi: ExtensionAPI) {
         ...(parked
           ? [
               `parked on ${displayKey(parked.key)} — leased by ${parked.short}, nothing of ours runs there, moves itself when a box frees`,
-              `sends while parked: ${holdSends ? "held back with a note, /lease sends allow lets them through" : "allowed through, they queue behind the holder"}`,
             ]
           : []),
         rank,
@@ -2635,7 +2607,6 @@ ${r.text}`,
           ownSlot = e?.data?.ownSlot === true;
           // sessions written before auto-release existed default to on
           autoRelease = e?.data?.autoRelease !== false;
-          holdSends = e?.data?.holdSends !== false;
           // an env override is tuning or test intent and outranks the persisted choice
           leaseIdleMs = envOf("LEASE_IDLE_MS")
             ? Number(envOf("LEASE_IDLE_MS"))
@@ -2710,18 +2681,18 @@ ${r.text}`,
     }
   });
 
-  // A parked session does not queue its prompts behind the holder, it holds them back and says
-  // why at the moment the human would otherwise wonder. Slash commands still pass, including the
-  // built-in ones, so /models, /rank, /lease and /compact all work while parked, and extension
-  // injected messages pass since those are ours to route.
+  // A parked session never sends its own prompts, there is no flag to release them, the park is
+  // itself the answer. It says so at the moment the human would otherwise wonder. Slash commands
+  // still pass, including the built-in ones, so /models, /rank, /lease and /compact all work while
+  // parked, and extension injected messages pass since those are ours to route.
   pi.on("input", async (event: any, ctx) => {
-    if (!parked || !holdSends) return { action: "continue" };
+    if (!parked) return { action: "continue" };
     const text = String(event?.text ?? "");
     if (event?.source === "extension") return { action: "continue" };
     if (!text.trim() && !event?.images?.length) return { action: "continue" };
     if (text.startsWith("/")) return { action: "continue" };
     ctx.ui.notify(
-      `slice-of-pi: prompt held back \u2014 ${parked.host} holds ${displayKey(parked.key)} and this session has no box of its own, so nothing was sent. /models picks a box, /rank shows who holds what, /lease sends allow lets one through`,
+      `slice-of-pi: prompt held back, ${parked.host} holds ${displayKey(parked.key)} and this session has no box of its own, so nothing was sent. Nothing is sent while parked, /models picks a box and /rank shows who holds what`,
       "warning",
     );
     return { action: "handled" };

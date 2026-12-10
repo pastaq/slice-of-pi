@@ -26,7 +26,6 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/lease set_lease on\|off` | claim or release this session's model |
 | `/lease set_lease <provider/model>` | claim that model and move onto it, naming who is pushed off |
 | `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
-| `/lease sends hold\|allow` | whether a parked session holds your prompts back, default hold |
 | `/lease subagents remote\|local` | whether this session's own box may host children, default remote |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |

@@ -238,10 +238,12 @@ async function main() {
   assert.equal(await send("summarise the diff"), "handled", "a parked prompt is held back");
   assert.match(since(n8), /prompt held back/, `the human is told at that moment: ${since(n8)}`);
   assert.ok(since(n8).includes("/models picks a box"), `and given what to do instead: ${since(n8)}`);
-  assert.ok(since(n8).includes("/lease sends allow"), `and how to override it: ${since(n8)}`);
+  assert.doesNotMatch(since(n8), /sends allow|lets one through/, `and nothing is offered to release the hold: ${since(n8)}`);
   const stFrom = notes.length;
   await commands.lease.handler("status", ctx);
-  assert.match(notes.slice(stFrom).join(" | "), /sends while parked: held back/, `status reports the policy`);
+  const status = notes.slice(stFrom).join(" | ");
+  assert.match(status, /parked on /, "status reports the park");
+  assert.doesNotMatch(status, /sends while parked/, "and no send policy row is left to toggle");
 
   // slash commands keep working, including built-ins, since holding them would lock the human out
   for (const cmd of ["/compact", "/models", "/rank", "/lease status"]) {
@@ -250,11 +252,11 @@ async function main() {
   assert.equal(await send("", { images: [{ type: "image" }] }), "handled", "an image-only prompt is a prompt too");
   assert.equal(await send("queued by an extension", { source: "extension" }), "continue", "extension-injected messages are ours to route");
 
-  // the human can let sends through, and take it back again
+  // there is no flag that releases a park, the park itself is the answer
+  const noFlag = notes.length;
   await commands.lease.handler("sends allow", ctx);
-  assert.equal(await send("go ahead anyway"), "continue", "/lease sends allow lets a prompt through");
-  await commands.lease.handler("sends hold", ctx);
-  assert.equal(await send("back to holding"), "handled", "and /lease sends hold holds them again");
+  assert.match(notes.slice(noFlag).join(" | "), /takes set_lease \| subagents/, "sends is refused as an unknown flag");
+  assert.equal(await send("go ahead anyway"), "handled", "and the prompt is still held back");
 
   // the holder releasing its lease unparks us and the prompts flow again
   p2.rec.leasing = null;

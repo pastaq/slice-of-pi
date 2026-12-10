@@ -1,0 +1,143 @@
+# slice-of-pi
+
+Pi plugin for a tailscale cluster of llama.cpp boxes. Fully peer-to-peer, every session announces
+itself, there is nothing to deploy.
+
+```bash
+pi install npm:pi-slice-of-pi
+```
+
+- Holds an exclusive lease on the model your session uses. Peers see the claim and refuse that model.
+- Tracks idle and busy slots across the tailnet by polling each llama.cpp provider's own `/slots`.
+- Puts work on idle slots. `fleet_subagent` runs one step, `fleet_batch` fans out up to eight, and
+  `/lease queue` runs work you wrote the moment a slot frees.
+
+Discovery is `tailscale status --json`. Each session serves `GET /lease` on port 8790 upward and
+polls every peer plus `127.0.0.1` every 5 seconds. No state is stored anywhere, a dead session
+disappears at the next poll, and an unreachable peer claims nothing.
+
+## Commands
+
+`/lease` owns the flags and the queue, `/models` owns selection, `/rank` owns the fleet view.
+
+| command | effect |
+| --- | --- |
+| `/lease` | settings list, space toggles, esc closes |
+| `/lease set_lease on\|off` | claim or release this session's model |
+| `/lease set_lease <provider/model>` | claim that model and move onto it, naming who is pushed off |
+| `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
+| `/lease sends hold\|allow` | whether a parked session holds your prompts back, default hold |
+| `/lease subagents remote\|local` | whether this session's own box may host children, default remote |
+| `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
+| `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
+| `/lease status` | every flag, the claim, and the last ranking |
+| `/models`, `/models <provider/model>` | picker, or select without the picker |
+| `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
+
+The tools the model sees are `fleet_subagent`, `fleet_batch` for 1 to 8 independent tasks in one call,
+and `fleet_status`, which is the same view the model reads before it delegates.
+
+## Behaviour worth knowing
+
+**A leased box is never a dispatch target**, not by another session and not by the session holding it.
+Every server here runs a single slot, so a child placed there would wait behind the turn that spawned
+it while that turn waits on the child.
+
+**A lease needs loopback or LAN reachability.** A box reachable only over the tailnet cannot be
+leased, since that would let a remote session push people off a machine they are using on their own
+network and keep blocking it after its own VPN drops. `/lease` refuses with a note rather than an
+error, selection stays available, and `allowTailnetLeases: true` overrides it.
+
+**An idle lease releases itself.** Default on at 30 minutes, choices 5, 15, 30 and 60. The holder's
+poll timer releases it and every peer also judges the published timestamp on its own clock, so an
+asleep or crashed holder blocks nobody. A released lease lends its box, and using the model again
+re-claims it.
+
+**The lease follows the box you stand on.** Switching models off a claimed box releases it.
+
+**If another session claims the model you are talking on, the conversation moves.** The landing spot
+is picked before anything is compacted, idle always beats busy, and compaction runs only when the
+conversation would fill more than 80 percent of that window. With no free box the session parks, your
+prompts are held with a note, slash commands still pass, and it moves as soon as a slot frees.
+
+The line above the editor carries the same state:
+
+```
+⛁ fleet: 3/5 idle · slot: idle · ⚑ holding gpu1 · expiration: 30 min · subagents: remote · announce:8790
+```
+
+`slot:` is the box this conversation runs on and it is live, not poll-stale, because our own turn or
+one of our children on that server reads busy at once.
+
+## Delegation
+
+Every turn carries a live `fleet` section in the system prompt, built from current slot state, so it
+can never advertise a box that is busy. It names the idle boxes, states the own-slot policy, and says
+what belongs on a slot. The argument is economics, a local read costs nothing while a child costs a whole
+model run, so the steps that have to think go out and free local I/O stays here. One fan-out
+call is cheaper than the local grind it replaces, which is why `fleet_batch` exists.
+
+A bound on local tool calls was implemented, measured, and removed. A capable model delegated on its
+own with no refusals and did its cheap reads locally, a weak one answered a refusal by writing a very
+long reply out of recall. Refusing free local work to buy GPU time is backwards.
+
+## Config
+
+`~/.pi/agent/slice-of-pi.json`, one spelling and no fallback.
+
+```json
+{ "fleetPortBase": 8790, "fleetPortSpan": 10, "pollMs": 5000, "leaseIdleMins": 30, "fleetProfiles": {} }
+```
+
+`fleetProfiles` pins per-box quality and throughput when the live read is not enough. Env overrides
+are `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS` and
+`SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+
+`GET /lease` is unauthenticated on the tailnet and publishes session id, version, label, cwd, model and
+claim. It is how claims resolve across different `models.json` views, and a peer's raw fingerprint is
+never printed to a human.
+
+## Tests
+
+`npm test` runs eight suites, each in its own child process with a bounded timeout, then the privacy
+gate. One suite on its own:
+
+```bash
+node --experimental-strip-types test/fit.test.mjs
+node test/smoke.mjs
+```
+
+The gate is `tools/leakcheck.mjs`. It fails the build on any real hostname, address outside loopback
+and the two synthetic test ranges, model family name, home path or hardware string anywhere in this
+tree, since the tree is published.
+
+## Releases
+
+A release is a manually run workflow dispatch. CI installs peers, runs the gate, bumps `package.json`,
+writes the CHANGELOG entry from the commits in the range, publishes that tree to npm, and only then commits,
+tags `v<version>`, pushes and opens the GitHub release with the same body. Publishing first means a registry
+rejection leaves no tag and no release behind, so a retry is not mistaken for a taken version.
+
+The version comes from the commits since the last tag, `feat` for minor, `fix` or `perf` for patch, a bang
+or a `BREAKING CHANGE` footer for major, and typing a version at dispatch overrides it. A range of only
+maintenance commits refuses rather than inventing a number. Entry titles are commit subjects without their
+type prefix, grouped under Features, Bug fixes and Chores with empty groups omitted, and the GitHub release
+carries the same text.
+
+Publishing currently bootstraps with an `NPM_TOKEN` secret, because npm configures a trusted publisher
+per package and the package has to exist first. Once it does, the workflow drops the token and publishes
+by OIDC through the `id-token: write` permission, and npm generates provenance on its own for a public
+repository. npm requires npm CLI 11.5.1 or later and Node 22.14.0 or higher, so CI uses Node 24.
+
+Hosts install from npm and `pi update --extensions` keeps them current. A development box links a
+checkout instead, and the managed install and the symlink must never both exist on one host, since that
+loads the extension twice with two announce ports and two claims.
+
+## Further reading
+
+- [`AGENTS.md`](./AGENTS.md) for the permissions rules, the code and documentation style, the
+  invariants that must not break, and the `/lease` wire contract.
+- [`AGENTS.md`](./AGENTS.md) also carries the permissions rules agents must follow and the invariants that
+  must not break.
+- [`CHANGELOG.md`](./CHANGELOG.md) is generated by CI from the commits in a release and feeds pi's extension
+  updates banner.

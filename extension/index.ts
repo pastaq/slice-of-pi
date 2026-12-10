@@ -1,0 +1,2749 @@
+// slice-of-pi, tailscale fleet control for pi, peer-to-peer with no central server
+// /lease claims this session's model, every session serves GET /lease on 8790 and up, and peers poll each other
+// a dead session stops answering and vanishes at the next peer poll, so there is no TTL bookkeeping and nothing to deploy
+// a model claimed elsewhere is blocked here, red in /models, and a built-in selection onto it is reverted naming the holder
+// fail-open by construction, an unreachable peer claims nothing
+// fleet slot state comes from each llama.cpp provider's /slots endpoint
+// fleet_subagent and /lease dispatch run a headless pi --print on an idle unclaimed fleet slot
+// config lives in ~/.pi/agent/slice-of-pi.json with fleetPortBase and pollMs, or env SLICE_OF_PI_PORT and SLICE_OF_PI_POLL_MS
+
+import { spawn, execFile } from "node:child_process";
+import { hostname, homedir } from "node:os";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
+import { Container, type SettingItem, SettingsList } from "@earendil-works/pi-tui";
+import { createHash } from "node:crypto";
+import {
+  claimRespected,
+  classifyTaskText,
+  dedupeFleet as dedupeFleetPure,
+  fingerprintProps,
+  groupProviders,
+  hostKind,
+  isSelfRecord,
+  KIND_RANK,
+  LEASE_IDLE_CHOICES_MIN,
+  parseModelProfile,
+  profileFromServer,
+  rankCandidates,
+  rankForFit,
+  rankLine,
+  samenessScore,
+  ctxLabel,
+  snapLeaseIdleMin,
+  type Candidate,
+  type HostKind,
+  type RankedCandidate,
+  type ServerEvidence,
+  type ServerIdentityInput,
+  type TaskClass,
+} from "./scoring.ts";
+
+// identity, the plugin is slice-of-pi, and npm needed a distinct name because slice-of-pi is taken
+const PKG_ID = "slice-of-pi";
+const NPM_NAME = "pi-slice-of-pi";
+const ENV_PREFIX = "SLICE_OF_PI_";
+
+// env lookup in SLICE_OF_PI_PORT style, one spelling, no fallback to hunt for
+function envOf(name: string): string | undefined {
+  return process.env[`${ENV_PREFIX}${name}`];
+}
+
+// session entry customType, one spelling for reads and writes alike
+function entryType(kind: string): string {
+  return `${PKG_ID}-${kind}`;
+}
+function isEntryType(type: unknown, kind: string): boolean {
+  return type === entryType(kind);
+}
+
+// installed version, read from the package root one level up, so only package.json can drift
+const PKG_VERSION: string = (() => {
+  for (const rel of ["../package.json", "./package.json"]) {
+    try {
+      const j = JSON.parse(readFileSync(new URL(rel, import.meta.url), "utf8"));
+      if ((j?.name === NPM_NAME || j?.name === PKG_ID) && typeof j.version === "string") return j.version;
+    } catch {
+      /* no manifest at this path */
+    }
+  }
+  return "0.0.0-dev";
+})();
+
+const SLOTS_TIMEOUT_MS = 3000;
+const DISCOVER_CACHE_MS = 60_000;
+const IDENTITY_REFRESH_MS = 60_000; // re-fingerprint fleet /props this often
+const PEER_STALE_MS = 15_000;
+
+interface PeerSession {
+  ip: string;
+  port: number;
+  pid: number;
+  sessionId: string;
+  hostname: string;
+  label: string;
+  cwd: string;
+  model: string;
+  modelName?: string | null; // the holder's own name for that model
+  leasing: string | null; // model key this session exclusively claims
+  leasingFp?: string | null; // live /props fingerprint of the claimed server
+  leasingName?: string | null; // how the claiming session names that server, display fallback
+  childSids?: string[]; // subagent sessions this session spawned
+  // published idle-release policy, peers judge the claim themselves because an idle session runs no turn that could flip a flag
+  leaseActiveAt?: number | null; // epoch ms of the holder's last real use of the box, on the holder clock
+  leaseIdleMs?: number | null; // idle window the holder declared, null means holds until released
+  leaseExpired?: boolean; // holder released the claim for idleness
+  holderNow?: number | null; // holder clock when we polled it, which removes skew
+  subagents: number;
+  ts: string;
+  lastSeen: number;
+}
+
+interface SlotView {
+  provider: string;
+  state: "idle" | "busy" | "unreachable" | "error" | "external";
+  busy: number | null;
+  slots: number | null;
+  url: string;
+  error: string;
+  checkedAt: number;
+  via?: string; // variant provider actually polled, LAN twin or tailnet twin
+  rttMs?: number; // measured while polling /slots, the locality signal
+  tps?: number | null; // decode tok/s measured from /metrics deltas when the build serves it
+  prefillTps?: number | null; // prefill tok/s measured from /slots progress deltas
+  nCtx?: number | null; // context window the server is running per /props, its capacity
+  kind?: HostKind; // address that answered, loopback or lan means this box is local to us
+}
+
+interface ProfileOverride {
+  quality?: number; // 0..10, overrides quant and size inference
+  tps?: number; // pretend measured decode throughput
+  prefillTps?: number; // pretend measured prefill throughput
+}
+
+function loadConfig(): {
+  portBase: number;
+  portSpan: number;
+  pollMs: number;
+  queueParallel: number;
+  leaseIdleMs: number;
+  profiles: Record<string, ProfileOverride>;
+  allowTailnetLease: boolean;
+} {
+  let cfg: Record<string, unknown> = {};
+  for (const file of [`${PKG_ID}.json`]) {
+    try {
+      cfg = JSON.parse(readFileSync(`${homedir()}/.pi/agent/${file}`, "utf8"));
+      break;
+    } catch {
+      /* optional file, either name */
+    }
+  }
+  return {
+    portBase: Number(envOf("PORT") || cfg.fleetPortBase || 8790),
+    portSpan: Number(cfg.fleetPortSpan || 10),
+    pollMs: Number(envOf("POLL_MS") || cfg.pollMs || 5000),
+    // how many queued tasks may run at once, clamped so a queue cannot take the whole fleet
+    queueParallel: Math.max(1, Math.min(4, Number(cfg.queueParallel || 2))),
+    // auto-release window in minutes, snapped to 5 15 30 60, default 30
+    // SLICE_OF_PI_LEASE_IDLE_MS sets raw milliseconds for tests and skips snapping
+    leaseIdleMs: envOf("LEASE_IDLE_MS")
+      ? Number(envOf("LEASE_IDLE_MS"))
+      : snapLeaseIdleMin(cfg.leaseIdleMins) * 60_000,
+    profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
+    // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
+    allowTailnetLease:
+      cfg.allowTailnetLeases === true || ["1", "true", "yes"].includes(String(envOf("ALLOW_TAILNET_LEASE") ?? "").toLowerCase()),
+  };
+}
+
+// human-readable idle window, sub-minute values only exist through the env override
+function clockOf(ms: number): string {
+  return new Date(ms).toTimeString().slice(0, 5);
+}
+
+function minsOf(ms: number): string {
+  if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))}s`;
+  const m = ms / 60_000;
+  return Number.isInteger(m) ? `${m} min` : `${m.toFixed(1)} min`;
+}
+
+// a provider is in the fleet when baseUrl is a raw host on the tailnet, LAN or localhost, meaning one of our llama.cpp boxes
+// cloud providers are never claimed and never probed
+function isFleetHost(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const h = new URL(baseUrl).hostname;
+    return /^100\./.test(h) || /^192\.168\./.test(h) || h === "localhost" || h === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+const isTsIp = (ip: string) => /^100\./.test(ip);
+
+function urlHostPort(baseUrl: string): string {
+  try {
+    const u = new URL(baseUrl);
+    return `${u.hostname}:${u.port || (u.protocol === "https:" ? "443" : "80")}`;
+  } catch {
+    return "";
+  }
+}
+
+function slotsUrl(baseUrl: string): string {
+  let root = baseUrl.replace(/\/+$/, "");
+  if (root.endsWith("/v1")) root = root.slice(0, -3);
+  return `${root}/slots`;
+}
+
+export default function (pi: ExtensionAPI) {
+  const cfg = loadConfig();
+  const sessionId = `pi-${hostname()}-${process.pid}`;
+  const self = { sessionId, hostname: hostname(), pid: process.pid };
+
+  // true while this session is generating on the server it talks to
+  // on a 1-slot server our own turn is what makes that slot busy, and without this a foreign job would look like ours
+  let agentActive = false;
+  let agentActiveSince = 0;
+  const ACTIVE_MAX_MS = 15 * 60_000; // a missed settle must not mark a slot ours forever
+  const ourTurnActive = () => agentActive && Date.now() - agentActiveSince < ACTIVE_MAX_MS;
+
+  // live child subagents, session id to the model key each runs on
+  // a child's work is never mistaken for a foreign holder of the slot its parent leased
+  // a child running on the leased box is real use of it, which keeps the lease from idle-releasing
+  const childKeys = new Map<string, string>();
+  // a fan-out picks several boxes before any child starts, and a slot still reads idle until the child's
+  // first request lands, so a pick reserves its box or a batch would stack several children on one slot
+  const reservedKeys = new Set<string>();
+
+  let ctxRef: ExtensionContext | null = null; // latest ctx, the http handler and discovery run outside event callbacks
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let server: http.Server | undefined;
+  let myPort: number | undefined;
+  let reverting = false;
+  let subagentCount = 0;
+
+  // HUMAN QUEUE, work the human wrote, started by the plugin the moment a slot frees
+  // the tasks come from a person, so nothing spends a GPU on a guess, and nothing runs again after a restart
+  type QueueItem = { id: number; task: string; cls: TaskClass; cwd: string; addedAt: number; status: "queued" | "running" | "done" | "failed"; key?: string; note?: string };
+  const queue: QueueItem[] = [];
+  let queueSeq = 0;
+  let queueActive = 0;
+  const QUEUE_CAP = 20;
+
+  let leasingEnabled = false; // lease flag from /lease, persisted per session
+  let ownSlot = false; // own-slot subagent flag from /lease, persisted per session, default off
+  // a parked session holds its own prompts back instead of queueing them behind the holder
+  let holdSends = true;
+  let heldKey: string | undefined; // key we claim while leasingEnabled
+  let heldProvider: string | undefined; // provider name we claim through, for fingerprint publishing
+  let heldModelId: string | undefined; // model id of the claim, so the key survives a registry refresh
+
+  // AUTO-RELEASE, a lease that goes unused gives the box back
+  // an idle session runs no turn so its own agent cannot notice, and one hour away must not block a 1-slot GPU for that hour
+  // the holder's poll timer releases the lease, and the holder publishes last use plus window so every peer stops respecting the claim alone
+  // released means announced as no claim, the session stays on the model with nothing running and nothing to migrate
+  // using it again re-claims it, and whoever moved in is evicted like any other claim
+  // default on for 30 minutes, /lease autolease or a bare number of minutes changes it
+  let autoRelease = true;
+  let leaseIdleMs = cfg.leaseIdleMs;
+  let lastLeaseUseAt = Date.now(); // epoch ms, the timestamp peers judge the claim by
+  let leaseExpired = false; // armed but idle-released
+
+  // EVICTION, being pushed off the model this session is already talking on
+  // exclusivity must never lock a running session out of its own conversation, so the victim leaves on its own terms
+  // compact first, the summary is written by the model that already holds the context so it also fits a smaller fallback
+  // then migrate to the best fit by rankForFit, window plus weight sameness plus quality, idle before busy
+  // ctx.compact aborts an in-flight run so this only fires when idle, and mid-turn we wait for agent_settled
+  let evicting = false;
+  const fledAt = new Map<string, number>(); // "key|holder session" → when we left it
+  const RE_FLEE_MS = 60_000; // a re-claim of that key after an idle release may evict us again
+  const FLEE_MEMORY_MS = 10 * 60_000;
+  let pendingEvict: { key: string; holder: PeerSession } | undefined;
+  // a full fleet parks us on the box we were pushed off rather than destroying the context
+  let parked: { key: string; holderId: string; short: string; host: string; since: number } | undefined;
+  const parkedNoted = new Map<string, number>(); // one notice per foreign claim, a full fleet must not nag
+  const EVICT_COMPACT_WAIT_MS = 90_000; // compaction can queue behind the holder
+  // a conversation at or under this share of the landing box's window moves without compaction
+  const COMPACTION_FILL = 0.8;
+
+  // LIVE SERVER IDENTITY, decided from the servers and never from provider naming
+  // one llama.cpp box is often listed twice in models.json, once by LAN address and once by tailnet address
+  // GET /props fingerprints the GGUF path, slot count, context size, quant and vocab tokens, so one fingerprint means one process
+  // tailscale status gives the hostname per 100.x address, and two hostnames are two machines even on byte-identical models
+  // identical host and port is trivially the same server
+  // the identity id is the fingerprint hash, so every session computes the same id for a box from whichever address it reaches
+  // that makes a LAN lease block the tailnet entry too, while two boxes running identical GGUFs stay separate
+  // an address we cannot fingerprint keeps its own provider name, fail-open, a duplicate beats a false merge
+  let idByProvider = new Map<string, string>(); // provider -> server identity id
+  let nameById = new Map<string, string>(); // identity -> display name, the most local member
+  const fpByProvider = new Map<string, { fp: string | null; at: number }>();
+  const tsHostByIp = new Map<string, string>(); // 100.x address -> tailscale hostname
+  let identityAt = 0;
+
+  const identityOf = (provider: string) => idByProvider.get(provider) ?? provider;
+
+  // our server id for a fingerprint another session published
+  const idForFingerprint = (fp: string): string | undefined => {
+    for (const [prov, rec] of fpByProvider) if (rec.fp === fp) return idByProvider.get(prov);
+    return undefined;
+  };
+
+  // resolve a peer's lease key into our view of the fleet, using the fingerprint it publishes
+  // a key we cannot settle is left untouched, fail-open
+  const resolvePeerKey = (key: string, fp?: string | null, name?: string | null): string => {
+    if (!key) return key;
+    // a peer's own model name wins when its key is malformed, since a published fingerprint is not a key
+    const modelPart = (k: string): string => {
+      if (name?.includes("/")) return name.slice(name.indexOf("/") + 1);
+      if (name) return name;
+      const segs = k.split("/");
+      return segs[segs.length - 1] ?? "";
+    };
+    const i = key.indexOf("/");
+    const srv = i < 0 ? key : key.slice(0, i);
+    if (!isSrvId(srv)) {
+      const local = fp ? idForFingerprint(fp) : undefined;
+      return local ? `${local}/${modelPart(key)}` : key;
+    }
+    if (nameById.has(srv) || !fp) return key;
+    const local = idForFingerprint(fp);
+    if (!local) return key;
+    return i < 0 ? local : `${local}/${modelPart(key)}`;
+  };
+  // provider/model lease key in canonical server identity, content derived, so LAN and tailnet views of one box agree
+  const modelKey = (m: { provider: string; id: string }) => `${identityOf(m.provider)}/${m.id}`;
+  const canonKey = (key: string): string => {
+    if (!key) return key;
+    const i = key.indexOf("/");
+    if (i < 0) return identityOf(key);
+    const prov = key.slice(0, i);
+    // a peer may name the server by its own provider name, map what we can
+    const mapped = [...idByProvider.entries()].find(([, id]) => id === prov)?.[0] ?? prov;
+    return `${identityOf(mapped)}/${key.slice(i + 1)}`;
+  };
+  // a server identity is a content hash or a provider name, short and without whitespace
+  // anything else is a peer publishing something we cannot key on, such as a raw /props fingerprint from its own machine
+  // never echo that into user-visible text
+  const isSrvId = (v: string): boolean => !!v && !/\s/.test(v) && v.length <= 64;
+  const saneModel = (v: string): boolean => !!v && !/\s/.test(v) && v.length <= 80;
+
+  const displayKey = (key: string): string => {
+    if (!key) return key;
+    const i = key.indexOf("/");
+    if (i < 0) return isSrvId(key) ? (nameById.get(key) ?? key) : "an unknown server";
+    const srv = isSrvId(key.slice(0, i)) ? (nameById.get(key.slice(0, i)) ?? key.slice(0, i)) : "an unknown server";
+    const model = saneModel(key.slice(i + 1)) ? key.slice(i + 1) : "an unknown model";
+    return `${srv}/${model}`;
+  };
+
+  // render a peer's claim, using the canonical name when we recognize the server
+  // a server missing from our models.json is shown with the name its holder uses, not a bare content hash
+  const displayClaim = (rec: PeerSession): string => {
+    const key = rec.leasing ?? rec.model;
+    if (!key) return "nothing";
+    const i = key.indexOf("/");
+    const srv = i > 0 ? key.slice(0, i) : key;
+    if (nameById.has(srv) && saneModel(i > 0 ? key.slice(i + 1) : "")) return displayKey(key);
+    // not a server we can name, so show the holder's own name and never a fingerprint
+    const mine = rec.leasingName;
+    return mine ? `${mine} (as named on ${rec.hostname || rec.ip})` : displayKey(key);
+  };
+
+  let discovered: string[] = [];
+  let discoveredAt = 0;
+  const peers = new Map<string, PeerSession>(); // ip and port -> last answer
+  const slots = new Map<string, SlotView>();
+  const metrics = new Map<string, { toks: number; at: number; busy: number; tps: number | null }>();
+  const prefillSamples = new Map<string, { idTask: unknown; proc: number; at: number; tps: number | null }>();
+
+  // OUR ENDPOINT
+
+  function selfRecord() {
+    const c = ctxRef;
+    return {
+      sessionId,
+      // the build this session runs, so a mixed fleet becomes visible instead of silently mis-resolving claims
+      v: PKG_VERSION,
+      pid: process.pid,
+      hostname: hostname(),
+      label: c?.sessionManager.getSessionName?.() || "",
+      cwd: c?.cwd ?? "",
+      model: c?.model ? modelKey(c.model) : "",
+      // what we call our own model, so peers can name it when their fleet view of this server differs from ours
+      modelName: c?.model?.provider && c?.model?.id ? `${c.model.provider}/${c.model.id}` : null,
+      // an idle-released claim is published as no claim, the box is free until this session uses it again
+      leasing: leasingEnabled && heldKey && !leaseExpired ? heldKey : null,
+      // publish what the claimed server actually runs, so a peer that cannot fingerprint it still resolves the claim to the right slot
+      leasingFp: leasingEnabled && heldProvider ? fpByProvider.get(heldProvider)?.fp ?? null : null,
+      // and what this session CALLS it, for peers whose fleet view differs
+      leasingName: leasingEnabled && !leaseExpired && heldProvider && c?.model ? `${heldProvider}/${c.model.id}` : null,
+      // when we last really used the claimed box, and how long we will hold it unused
+      // peers judge these on their own clock with skew removed, so an idle session never blocks anyone by itself
+      leaseActiveAt: leasingEnabled && heldKey ? lastLeaseUseAt : null,
+      leaseIdleMs: leasingEnabled && heldKey && autoRelease ? leaseIdleMs : null,
+      leaseExpired: leasingEnabled ? leaseExpired : false,
+      subagents: subagentCount,
+      // our children claim nothing, but a peer that sees one must know it is ours and not a rival holder
+      childSids: [...childKeys.keys()],
+      ts: new Date().toISOString(),
+      port: myPort ?? cfg.portBase,
+    };
+  }
+
+  function startServer(): Promise<void> {
+    return new Promise((resolve) => {
+      const srv = http.createServer((req, res) => {
+        const path = (req.url || "/").split("?")[0];
+        if (req.method === "GET" && (path === "/lease" || path === "/")) {
+          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          res.end(JSON.stringify(selfRecord()));
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not found", hint: "GET /lease" }));
+      });
+      let settled = false;
+      const onListening = () => {
+        if (settled) return;
+        settled = true;
+        // read the real port from the socket, a stale listening callback from a failed attempt reports the wrong one
+        const addr = srv.address();
+        myPort = typeof addr === "object" && addr ? addr.port : cfg.portBase;
+        srv.removeAllListeners("error");
+        srv.on("error", () => {}); // swallow later socket errors, fail open
+        resolve();
+      };
+      const tryBind = (port: number) => {
+        if (settled) return;
+        if (port >= cfg.portBase + cfg.portSpan) {
+          settled = true;
+          ctxRef?.ui.notify(`slice-of-pi: ports ${cfg.portBase}-${cfg.portBase + cfg.portSpan - 1} all busy — this session cannot announce itself`, "warning");
+          resolve();
+          return;
+        }
+        srv.once("error", (e: NodeJS.ErrnoException) => {
+          if (!settled && (e.code === "EADDRINUSE" || e.code === "EACCES")) tryBind(port + 1);
+          else if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+        srv.once("listening", onListening);
+        srv.listen(port, "0.0.0.0");
+        // unref so this socket can never be what keeps a process running, a one-shot pi -p has to be able to exit
+        srv.unref();
+      };
+      tryBind(cfg.portBase);
+      server = srv;
+    });
+  }
+
+  // TAILSCALE DISCOVERY
+
+  async function tailscaleHosts(): Promise<string[]> {
+    const out: string[] = [];
+    try {
+      const { stdout } = await new Promise<{ stdout: string }>((resolveP, reject) => {
+        execFile("tailscale", ["status", "--json"], { timeout: 2500 }, (err, so) => (err ? reject(err) : resolveP({ stdout: so })));
+      });
+      const st = JSON.parse(stdout);
+      // hostname per tailnet address, the identity contradiction guard
+      // two different hostnames are two machines even if a later probe shows byte-identical model config
+      const note = (name: string | undefined, ips: string[] | undefined) => {
+        for (const ip of ips ?? []) {
+          if (!isTsIp(ip)) continue;
+          out.push(ip);
+          if (name) tsHostByIp.set(ip, String(name).toLowerCase());
+        }
+      };
+      note(st?.Self?.HostName ?? st?.Self?.DNSName?.split(".")?.[0], st?.Self?.TailscaleIPs);
+      for (const peer of Object.values(st?.Peer ?? {}) as any[]) {
+        if (peer?.Online === false) continue;
+        note(peer?.HostName ?? peer?.DNSName?.split(".")?.[0], peer?.TailscaleIPs);
+      }
+    } catch {
+      /* tailscale CLI missing or down, fall back below */
+    }
+    return out;
+  }
+
+  function urlHosts(): string[] {
+    // fleet baseUrls always point at our boxes, used as a discovery fallback when the tailscale CLI is unavailable
+    const out: string[] = [];
+    try {
+      for (const m of ctxRef?.modelRegistry.getAll() ?? []) {
+        if (!isFleetHost(m.baseUrl)) continue;
+        const h = new URL(m.baseUrl!).hostname;
+        // probe tailnet and LAN addresses, LAN answers faster and reaches boxes whose tailnet peer is asleep
+        // duplicates seen on both are collapsed by sessionId in pollPeers
+        if (isTsIp(h) || /^192\.168\./.test(h)) out.push(h);
+      }
+    } catch {
+      /* no ctx yet */
+    }
+    return out;
+  }
+
+  async function discoverHosts(): Promise<string[]> {
+    if (discovered.length && Date.now() - discoveredAt < DISCOVER_CACHE_MS) return discovered;
+    const ips = new Set<string>(["127.0.0.1"]); // sibling sessions on this box
+    for (const ip of await tailscaleHosts()) ips.add(ip);
+    for (const ip of urlHosts()) ips.add(ip);
+    discovered = [...ips];
+    discoveredAt = Date.now();
+    return discovered;
+  }
+
+  // PEER POLLING
+
+  type Probe = { kind: "data"; rec: PeerSession } | { kind: "refused" } | { kind: "slow" };
+
+  async function probe(ip: string, port: number, timeoutMs: number): Promise<Probe> {
+    try {
+      const res = await fetch(`http://${ip}:${port}/lease`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (res.status !== 200) return { kind: "refused" };
+      const j = (await res.json()) as Partial<PeerSession>;
+      if (typeof j?.pid !== "number" || typeof j?.sessionId !== "string") return { kind: "refused" };
+      // only pid and sessionId are required, anything else absent or wrongly typed reads as no value rather than throwing
+      const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+      const num = (v: unknown): number | null => (typeof v === "number" ? v : null);
+      // a key a peer publishes is translated into our view of the fleet
+      // its own name for the box or model settles a key we cannot reproduce
+      const peerKey = (key: string | null, holderName: string | null): string | null =>
+        key ? resolvePeerKey(canonKey(key), str(j.leasingFp), holderName) : null;
+      const ts = String(j.ts ?? "");
+      return {
+        kind: "data",
+        rec: {
+          ip,
+          port,
+          pid: j.pid,
+          sessionId: j.sessionId,
+          hostname: String(j.hostname ?? ""),
+          label: String(j.label ?? ""),
+          cwd: String(j.cwd ?? ""),
+          modelName: str(j.modelName),
+          model: peerKey(str(j.model), str(j.modelName)) ?? "",
+          leasing: peerKey(str(j.leasing), str(j.leasingName)),
+          leasingFp: str(j.leasingFp),
+          leasingName: str(j.leasingName),
+          childSids: Array.isArray(j.childSids) ? j.childSids.map(String) : [],
+          leaseActiveAt: num(j.leaseActiveAt),
+          leaseIdleMs: num(j.leaseIdleMs),
+          leaseExpired: j.leaseExpired === true,
+          holderNow: Number.isFinite(Date.parse(ts)) ? Date.parse(ts) : null,
+          subagents: Number(j.subagents ?? 0),
+          ts,
+          lastSeen: Date.now(),
+        },
+      };
+    } catch (e) {
+      const name = (e as Error)?.name;
+      return name === "AbortError" || name === "TimeoutError" ? { kind: "slow" } : { kind: "refused" };
+    }
+  }
+
+  async function scanHost(ip: string): Promise<PeerSession[] | undefined> {
+    // canary on the base port, refused means nothing to find here so the rest of the range is skipped
+    // a timeout may mean the host is asleep, so keep whatever we knew before
+    const local = ip === "127.0.0.1";
+    const first = await probe(ip, cfg.portBase, 900);
+    if (first.kind === "slow") return undefined;
+    const recs: PeerSession[] = [];
+    if (first.kind === "data") recs.push(first.rec);
+    else if (!local) return recs; // remote host with nothing on the base port
+    // localhost keeps sweeping, a foreign app on the base port pushes our sessions up the range and local refusals are instant
+    for (let port = cfg.portBase + 1; port < cfg.portBase + cfg.portSpan; port++) {
+      const p = await probe(ip, port, local ? 900 : 1400);
+      if (p.kind === "data") recs.push(p.rec);
+      else if (p.kind === "refused") break; // ports bind in order, a gap means no more sessions
+      else return undefined; // went slow mid-sweep, keep the stale view
+    }
+    return recs;
+  }
+
+  async function pollPeers() {
+    const hosts = await discoverHosts();
+    // keyed by sessionId so one session reached over both loopback and its tailnet address counts once
+    const fresh = new Map<string, PeerSession>();
+    const definitive = new Set<string>(); // hosts that answered, empty or not
+    await Promise.all(
+      hosts.map(async (ip) => {
+        const recs = await scanHost(ip);
+        if (recs === undefined) return; // host asleep or unreachable, keep the stale view until eviction
+        definitive.add(ip);
+        for (const rec of recs) {
+          // ourselves, seen over loopback or our own tailnet address
+          // match on session id first, pids collide across hosts, so a pid alone would ignore a real holder elsewhere
+          if (isSelfRecord(self, rec)) continue;
+          const prev = fresh.get(rec.sessionId);
+          // one session seen over several addresses of one box keeps the most local address as its contact
+          if (!prev || KIND_RANK[hostKind(rec.ip)] < KIND_RANK[hostKind(prev.ip)]) fresh.set(rec.sessionId, rec);
+        }
+      }),
+    );
+    // a record another host reports as one of its children is that host's own subagent work, not a rival holder
+    // dropped after the sweep so parent and child resolve in either order, and on the own-slot path it runs on our leased key
+    const childOf = (id: string) => [...fresh.values()].some((p) => p.childSids?.includes(id));
+    for (const id of [...fresh.keys()]) if (childOf(id)) fresh.delete(id);
+
+    const now = Date.now();
+    for (const [id, rec] of [...peers]) {
+      const updated = fresh.get(id);
+      if (updated) peers.set(id, updated);
+      else if (definitive.has(rec.ip)) peers.delete(id); // its host answered without it
+      else if (rec.lastSeen < now - PEER_STALE_MS) peers.delete(id);
+    }
+    for (const [id, rec] of fresh) if (!peers.has(id)) peers.set(id, rec);
+  }
+
+  // IDENTITY REFRESH, fingerprint every fleet address with live GET /props and recompute which entries are one server
+  // runs from the poll loop, so identity is learned as servers come and go and never assumed from a provider name
+
+  const propsUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "")}/props`;
+
+  function safeHost(baseUrl: string | undefined): string {
+    try {
+      return baseUrl ? new URL(baseUrl).hostname : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function fetchProps(model: any, baseUrl: string): Promise<any | null> {
+    let apiKey: string | undefined;
+    try {
+      const auth = await ctxRef!.modelRegistry.getApiKeyAndHeaders(model);
+      apiKey = auth.ok ? auth.apiKey : undefined;
+    } catch {
+      /* ignore */
+    }
+    const headers = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
+    try {
+      const res = await fetch(propsUrl(baseUrl), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
+      if (!res.ok) return null; // 401 or no /props, identity and specs stay unknown
+      const j = await res.json().catch(() => null);
+      return j && typeof j === "object" ? j : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // what each provider's server reports about itself, the GGUF it serves, its quant and the window it loaded
+  // models.json only carries an id like model-a, which says nothing about the weights or window running
+  // identity comes from this, and so does every judgement about how good or how roomy a box is
+  const propsByProvider = new Map<string, { props: any; at: number }>();
+
+  // evidence about a registry model, what its server says and what models.json calls it
+  function evidenceOf(m: { provider?: string; id?: string; name?: string } | null | undefined): ServerEvidence | null {
+    if (!m?.provider) return null;
+    const props = propsByProvider.get(m.provider)?.props ?? null;
+    return {
+      idOrName: `${m.id ?? ""} ${m.name ?? ""}`.trim(),
+      modelPath: props?.model_path ?? null,
+      ftype: props?.model_ftype ?? null,
+      nCtx: props?.default_generation_settings?.n_ctx ?? null,
+      totalSlots: props?.total_slots ?? null,
+    };
+  }
+
+  async function refreshIdentity(force = false): Promise<void> {
+    if (!force && Date.now() - identityAt < IDENTITY_REFRESH_MS) return;
+    identityAt = Date.now();
+    await tailscaleHosts(); // populates tsHostByIp, the contradiction guard
+
+    const reps = new Map<string, { provider: string; baseUrl: string; kind: HostKind; model: any }>();
+    for (const m of fleetModels()) {
+      if (reps.has(m.provider)) continue;
+      reps.set(m.provider, { provider: m.provider, baseUrl: m.baseUrl!, kind: hostKind(safeHost(m.baseUrl)), model: m });
+    }
+
+    // fingerprints are sticky on failure, a brief outage or a 401 keeps the last known one
+    // only a successful read of different content moves one, so a server's identity and an active lease cannot flap
+    await Promise.all(
+      [...reps.values()].map(async (r) => {
+        const props = await fetchProps(r.model, r.baseUrl);
+        const fp = fingerprintProps(props);
+        if (fp) {
+          fpByProvider.set(r.provider, { fp, at: Date.now() });
+          propsByProvider.set(r.provider, { props, at: Date.now() });
+        } else {
+          if (!fpByProvider.has(r.provider)) fpByProvider.set(r.provider, { fp: null, at: Date.now() });
+          // keep the last known specs through a brief outage so capacity and sameness do not flap because /props timed out once
+          if (!propsByProvider.has(r.provider)) propsByProvider.set(r.provider, { props: null, at: Date.now() });
+        }
+      }),
+    );
+
+    const entries: ServerIdentityInput[] = [...reps.values()].map((r) => ({
+      provider: r.provider,
+      kind: r.kind,
+      fp: fpByProvider.get(r.provider)?.fp ?? null,
+      tsHost: tsHostByIp.get(safeHost(r.baseUrl)) ?? null,
+      hostPort: urlHostPort(r.baseUrl),
+    }));
+
+    const group = groupProviders(entries); // provider -> representative provider
+    const members = new Map<string, ServerIdentityInput[]>();
+    for (const e of entries) {
+      const rep = group.get(e.provider) ?? e.provider;
+      const list = members.get(rep) ?? [];
+      list.push(e);
+      members.set(rep, list);
+    }
+
+    const nextId = new Map<string, string>();
+    const nextName = new Map<string, string>();
+    for (const [rep, list] of members) {
+      const fpOf = list.map((m) => fpByProvider.get(m.provider)?.fp).find((f): f is string => !!f) ?? null;
+      // content hash identity, every session computes the same id for a box whichever address its models.json reaches
+      // so a lease taken over LAN blocks the tailnet entry too, while two boxes running byte-identical GGUFs stay distinct
+      const id = fpOf ? `srv-${createHash("sha1").update(fpOf).digest("hex").slice(0, 10)}` : rep;
+      nextName.set(id, rep);
+      for (const m of list) nextId.set(m.provider, id);
+    }
+
+    // measured state and our own claim survive a regroup
+    // the previous key is a recorded identity or the bare provider name while unfingerprinted, so the move to a content hash migrates slots, throughput samples and leases cleanly
+    const fold = new Map<string, string>();
+    for (const prov of reps.keys()) {
+      const oldId = idByProvider.get(prov) ?? prov;
+      const newId = nextId.get(prov);
+      if (newId && newId !== oldId) fold.set(oldId, newId);
+    }
+    idByProvider = nextId;
+    nameById = nextName;
+    for (const [oldId, newId] of fold) {
+      const s = slots.get(oldId);
+      if (s) {
+        slots.delete(oldId);
+        if (!slots.has(newId)) slots.set(newId, { ...s, provider: nextName.get(newId) ?? s.provider });
+      }
+      const mt = metrics.get(oldId);
+      if (mt) {
+        metrics.delete(oldId);
+        metrics.set(newId, mt);
+      }
+      const ps = prefillSamples.get(oldId);
+      if (ps) {
+        prefillSamples.delete(oldId);
+        prefillSamples.set(newId, ps);
+      }
+    }
+    // our own claim re-derives from the provider we hold, so the announced key always carries the current server identity
+    // this stays right even when the grouping changes mid-lease, a reload or two addresses only just folding together
+    if (leasingEnabled && heldProvider && heldModelId) heldKey = `${identityOf(heldProvider)}/${heldModelId}`;
+  }
+
+  // SLOT POLLING
+
+  // fleet servers are deduplicated by live identity, addresses reporting the same model and config are one 1-slot server
+  // each server is polled once per tick, LAN address first when it answers, tailnet IP as fallback
+  // an asleep LAN entry never hides a busy slot, because the tailnet address still reports the true state
+  interface Variant {
+    provider: string; // real models.json provider, pi --model needs it
+    baseUrl: string;
+    kind: HostKind;
+    model: any; // a model object for this provider, for api-key lookup
+  }
+
+  function fleetGroups(): Map<string, Variant[]> {
+    const byProvider = new Map<string, Variant>();
+    for (const m of ctxRef?.modelRegistry.getAll() ?? []) {
+      if (!isFleetHost(m.baseUrl) || byProvider.has(m.provider)) continue;
+      byProvider.set(m.provider, { provider: m.provider, baseUrl: m.baseUrl!, kind: hostKind(safeHost(m.baseUrl)), model: m });
+    }
+    const groups = new Map<string, Variant[]>();
+    for (const v of byProvider.values()) {
+      const id = identityOf(v.provider);
+      const list = groups.get(id) ?? [];
+      list.push(v);
+      groups.set(id, list);
+    }
+    for (const list of groups.values()) list.sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind]); // LAN first, tailnet fallback
+    return groups;
+  }
+
+  // returns servers that answered this tick after being unreachable, which is worth re-ranking for
+  async function pollSlots(): Promise<string[]> {
+    const back: string[] = [];
+    const groups = fleetGroups();
+    await Promise.all(
+      [...groups].map(async ([id, variants]) => {
+        const prev = slots.get(id);
+        const name = nameById.get(id) ?? id;
+        let lastUrl = "";
+        let lastError = "";
+        for (const v of variants) {
+          // LAN first, try the most local address and fall through to tailnet
+          let apiKey: string | undefined;
+          try {
+            const auth = await ctxRef!.modelRegistry.getApiKeyAndHeaders(v.model);
+            apiKey = auth.ok ? auth.apiKey : undefined;
+          } catch {
+            /* ignore */
+          }
+          const url = slotsUrl(v.baseUrl);
+          lastUrl = url;
+          const headers = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
+          const t0 = Date.now();
+          try {
+            const res = await fetch(url, { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
+            const rttMs = Date.now() - t0;
+            const data = await res.json().catch(() => null);
+            if (Array.isArray(data)) {
+              const busy = data.filter((s: { is_processing?: boolean }) => s.is_processing).length;
+              const tps = await measureTps(id, url, headers, busy, prev?.tps ?? null);
+              const prefillTps = measurePrefill(id, data, prev?.prefillTps ?? null);
+              slots.set(id, {
+                provider: name,
+                state: busy > 0 ? "busy" : "idle",
+                busy,
+                slots: data.length,
+                url,
+                error: "",
+                checkedAt: Date.now(),
+                rttMs,
+                tps,
+                prefillTps,
+                via: v.provider,
+                kind: v.kind, // answered locally, so leasable from here
+                nCtx: propsByProvider.get(v.provider)?.props?.default_generation_settings?.n_ctx ?? prev?.nCtx ?? null,
+              });
+              if (prev?.state === "unreachable") back.push(name);
+              return; // first answering address wins, one poll per physical server
+            }
+            lastError = `http ${res.status}`;
+          } catch (e) {
+            lastError = String((e as Error).message ?? e); // this address is down, try the twin
+          }
+        }
+        slots.set(id, {
+          provider: name,
+          state: "unreachable",
+          busy: null,
+          slots: null,
+          url: lastUrl,
+          error: prev?.state === "unreachable" ? prev.error : lastError,
+          checkedAt: Date.now(),
+          rttMs: prev?.rttMs,
+          tps: prev?.tps,
+          prefillTps: prev?.prefillTps,
+          via: prev?.via,
+          kind: prev?.kind, // keep the last known locality/capacity while it is dark
+          nCtx: prev?.nCtx ?? null,
+        });
+      }),
+    );
+    return back;
+  }
+
+  function fleetModels() {
+    return ctxRef?.modelRegistry.getAll().filter((m) => isFleetHost(m.baseUrl)) ?? [];
+  }
+
+  // collapse one physical server's addresses into a single entry per server and model id
+  // the representative is the address we poll successfully, else the most local one, and subagents run against its real provider name so pi --model works
+  function dedupeFleet(list: any[]): any[] {
+    const via = new Map<string, string | undefined>();
+    for (const [id, s] of slots) via.set(id, s.via);
+    return dedupeFleetPure(list, identityOf, via);
+  }
+
+  function fleetModelsDeduped(): any[] {
+    return dedupeFleet(fleetModels());
+  }
+
+  // measured decode throughput, diffing llama.cpp's eval-token counter between polls
+  // sampled only across intervals where a slot was processing, so an idle server never fakes a speed
+  // EWMA smoothed, and absent falls back to an estimate
+  async function measureTps(provider: string, slotsEndpoint: string, headers: Record<string, string>, busy: number, prevTps: number | null): Promise<number | null> {
+    try {
+      const res = await fetch(slotsEndpoint.replace(/\/slots$/, "/metrics"), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
+      if (!res.ok) return prevTps;
+      const txt = await res.text();
+      const m = txt.match(/^\s*(?:llm:|llama:)?(?:eval|generation)_tokens_total\s+(\d+(?:\.\d+)?)/m);
+      if (!m) return prevTps;
+      const toks = Number(m[1]);
+      const now = Date.now();
+      const last = metrics.get(provider);
+      let tps = prevTps;
+      if (last && now - last.at > 1000 && toks > last.toks && (busy > 0 || last.busy > 0)) {
+        const inst = ((toks - last.toks) / (now - last.at)) * 1000;
+        if (inst > 0.2) tps = last.tps ? last.tps * 0.6 + inst * 0.4 : inst;
+      }
+      metrics.set(provider, { toks, at: now, busy, tps });
+      return tps;
+    } catch {
+      return prevTps; // this llama.cpp build has no /metrics, ours answer 501, so prefill uses the path below
+    }
+  }
+
+  // prefill throughput needs no /metrics, /slots reports n_prompt_tokens_processed for the in-flight task
+  // the delta over wall time while one id_task keeps processing is prefill tok/s, the throughput pi pays on tool-heavy turns
+  // cached prefix tokens never count, so this measures real GPU work
+  // a finished prefill stops the counter, so decode never pollutes it
+  function measurePrefill(provider: string, data: any[], prevTps: number | null): number | null {
+    const s0 = Array.isArray(data) ? data[0] : null;
+    const now = Date.now();
+    if (!s0 || !s0.is_processing || typeof s0.n_prompt_tokens_processed !== "number") return prevTps;
+    const last = prefillSamples.get(provider);
+    let tps = prevTps;
+    if (last && last.idTask === s0.id_task && now - last.at > 1000) {
+      const d = s0.n_prompt_tokens_processed - last.proc;
+      if (d > 0) {
+        const inst = (d / (now - last.at)) * 1000;
+        if (inst > 5) tps = last.tps ? last.tps * 0.6 + inst * 0.4 : inst;
+      }
+    }
+    prefillSamples.set(provider, { idTask: s0.id_task, proc: s0.n_prompt_tokens_processed, at: now, tps });
+    return tps;
+  }
+
+  // RANKING
+
+  // every fleet model scored for a task class, with busy, claimed and unreachable ones kept and given a reason so callers can explain
+  function buildCandidates(includeOwn = false): Candidate[] {
+    const out: Candidate[] = [];
+    // sameness is measured against the model this conversation runs on, keeping the same weights or at least quant and family preserves how it behaves
+    const curEv = evidenceOf(ctxRef?.model);
+    const currentKey = ctxRef?.model ? modelKey(ctxRef.model) : "";
+    const ownKey = currentKey || (leasingEnabled ? heldKey ?? "" : "");
+    for (const m of fleetModelsDeduped()) {
+      const key = modelKey(m);
+      if (!includeOwn && (key === currentKey || (leasingEnabled && key === heldKey))) continue; // busy running us
+      const s = slots.get(identityOf(m.provider));
+      const prof = cfg.profiles[key] ?? cfg.profiles[m.provider];
+      const isOwn = !!ownKey && key === ownKey;
+      let exclude: string | undefined;
+      if (!s) exclude = "not polled yet";
+      else if (s.state === "unreachable") exclude = `unreachable (${s.error || "?"})`;
+      else if (s.state === "error") exclude = `endpoint error (${s.error || "?"})`;
+      else if (s.state === "busy") {
+        // our own server reads busy because we are generating on it, which is no reason to refuse an own-slot child that simply queues behind
+        // only while this session is running, or has a child in flight, do we call that busy interval ours, so a foreign job still excludes it
+        if (isOwn && (ourTurnActive() || childKeys.size > 0)) exclude = undefined;
+        else if (isOwn) exclude = `busy ${s.busy}/${s.slots} — ours only while this session is generating; nothing of ours is in flight now`;
+        else exclude = `busy ${s.busy}/${s.slots}`;
+      }
+      // a box this session leases is never a dispatch target, a 1-slot server cannot serve our own turn
+      // and a child at once, the child queues behind us while we sit waiting on it, a deadlock not a gain
+      if (leasingEnabled && !!heldKey && key === heldKey && !leaseExpired) exclude = "leased to this session, never tasked";
+      const claim = leasedByOther(key);
+      if (!exclude && claim) exclude = `claimed by ${claim.hostname || claim.ip}`;
+      // evidence order, what the server says it serves through /props, then the id and name in models.json
+      // a provider whose /props 401s falls back to names
+      const ev = evidenceOf(m);
+      let modelProfile = ev?.modelPath || ev?.ftype ? profileFromServer(ev) : parseModelProfile(`${m.id} ${m.name ?? ""}`);
+      if (prof?.quality !== undefined) modelProfile = { ...modelProfile, quality: prof.quality };
+      const nCtx = s?.nCtx ?? ev?.nCtx ?? null;
+      let kind: HostKind = "remote";
+      try {
+        kind = hostKind(new URL(m.baseUrl ?? "").hostname);
+      } catch {
+        /* keep remote */
+      }
+      out.push({
+        key,
+        label: displayKey(key),
+        provider: m.provider,
+        own: isOwn,
+        modelProfile,
+        kind,
+        rttMs: s?.rttMs,
+        measuredTps: prof?.tps ?? s?.tps ?? null,
+        measuredPrefillTps: prof?.prefillTps ?? s?.prefillTps ?? null,
+        nCtx,
+        same: samenessScore(curEv, ev),
+        exclude,
+      });
+    }
+    return out;
+  }
+
+  function rankSection(cls: TaskClass, limit = 8, includeOwn = false): string[] {
+    const ranked = rankCandidates(buildCandidates(includeOwn), cls);
+    const usable = ranked.filter((r) => !r.exclude);
+    const lines = [`ranked for task class "${cls}" (perf for that class + locality, 0-100):`];
+    for (const r of ranked.slice(0, limit)) {
+      const rank = usable.includes(r) ? `#${usable.indexOf(r) + 1}` : " -";
+      lines.push(`  ${rank} ${rankLine(r)}`);
+    }
+    return lines;
+  }
+
+  // LEASE VIEWS
+
+  // the claim a peer's record actually imposes on us
+  // a holder that has not touched the box inside its own idle window plus grace blocks nothing, even while it still publishes the claim
+  // an idle, crashed or stuck holder cannot hold a GPU hostage
+  // a holder publishing no window, auto-release off, is respected indefinitely
+  function claimOf(r: PeerSession): string | null {
+    return claimRespected(r.leasing, {
+      leaseExpired: r.leaseExpired,
+      leaseIdleMs: r.leaseIdleMs,
+      leaseActiveAt: r.leaseActiveAt,
+      holderNow: r.holderNow,
+      lastSeen: r.lastSeen,
+      now: Date.now(),
+    })
+      ? r.leasing
+      : null;
+  }
+
+  function holdersOf(key: string): PeerSession[] {
+    return [...peers.values()].filter((r) => claimOf(r) === key);
+  }
+
+  function leasedByOther(key: string): PeerSession | undefined {
+    return holdersOf(key)[0];
+  }
+
+  // who a holder is, in as few characters as still identifies them, which is what one-line refusals need
+  // /rank and status can afford the full address from peerWho
+  function peerShort(r: PeerSession): string {
+    return `${r.hostname || r.ip}${r.label ? ` \u00b7 ${r.label}` : ""}`;
+  }
+
+  function peerWho(r: PeerSession): string {
+    const where = r.hostname || r.ip;
+    const what = r.label || r.cwd || r.sessionId;
+    return `${where} (${r.ip}:${r.port}) — session ${what} claims ${displayClaim(r)}`;
+  }
+
+  // UI
+
+  // background timers outlive the session ctx after an exit, a reload or a replaced session
+  // pi's ctx getters throw a stale ctx error once the runner is invalidated, so stop the loop rather than let it escape
+  function isStaleCtxError(e: unknown): boolean {
+    return /stale|invalidated/i.test(e instanceof Error ? e.message : String(e));
+  }
+
+  function stopLoop() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+
+  // notify from a background path where the ctx may be stale, since a session can end while a timer is in flight
+  // an unhandled rejection from an extension takes the whole process down, so these paths swallow it and stop the loop
+  function safeNotify(ctx: ExtensionContext | ExtensionCommandContext, msg: string, kind: "info" | "warning" | "error"): void {
+    try {
+      ctx.ui.notify(msg, kind);
+    } catch (e) {
+      if (isStaleCtxError(e)) stopLoop();
+    }
+  }
+
+  // the box half of a claim key in names, the model half is implied by the model this
+  // session stands on and every server here serves one model anyway
+  function boxNameOf(key: string): string {
+    const i = key.indexOf("/");
+    const srv = i < 0 ? key : key.slice(0, i);
+    return nameById.get(srv) ?? srv;
+  }
+
+  // One lease reading for every surface, so a flag and a claim cannot disagree.
+  // off is the flag itself, none means armed with no box here that may be held, and
+  // holding carries when an unused box goes back to the fleet.
+  function leaseText(): string {
+    if (!leasingEnabled) return "lease: off";
+    if (!heldKey) return "lease: none";
+    const box = boxNameOf(heldKey);
+    if (leaseExpired) return `⚑ holding ${box} · lent out while idle`;
+    return `⚑ holding ${box} · expiration: ${autoRelease ? minsOf(leaseIdleMs) : "off"}`;
+  }
+
+  // where this session's subagents may run, the same words as the /lease row and /lease status
+  function subagentText(): string {
+    return `subagents: ${ownSlot ? "local+remote" : "remote"}`;
+  }
+
+  function renderWidget() {
+    const ctx = ctxRef;
+    if (!ctx) return;
+    let hasUI = false;
+    try {
+      hasUI = ctx.hasUI;
+    } catch (e) {
+      if (isStaleCtxError(e)) stopLoop();
+      return;
+    }
+    if (!hasUI) return;
+    // canonical server identities, LAN and tailnet twins count once
+    const providers = new Set(slots.keys());
+    // which servers a peer holds, by identity id
+    // an idle-released claim is not a claim, so it must not dim a slot or a picker row
+    const claimedOn = new Set<string>();
+    for (const r of peers.values()) {
+      const key = claimOf(r);
+      const i = key ? key.indexOf("/") : -1;
+      if (key && i >= 0) claimedOn.add(key.slice(0, i));
+    }
+    let idle = 0;
+    for (const p of providers) {
+      if (slots.get(p)?.state === "idle" && !claimedOn.has(p)) idle++;
+    }
+    // is the box this conversation runs on free right now, realtime rather than waiting for the next poll
+    // our own turn or an own-slot child occupies the 1-slot server even while the last /slots answer said idle
+    const here = ctx.model ? slots.get(identityOf(ctx.model.provider)) : undefined;
+    const oursActive = agentActive || childKeys.size > 0;
+    let slotState = "n/a"; // no slot record, a cloud or API model, or nothing polled yet
+    if (oursActive) slotState = "busy";
+    else if (here?.state === "idle") slotState = "idle";
+    else if (here?.state === "busy") slotState = "busy";
+    else if (here?.state === "unreachable" || here?.state === "error") slotState = "down";
+    // total server count, even before the first successful poll
+    const total = providers.size || new Set(fleetModels().map((m) => identityOf(m.provider))).size;
+    // the line is built from fragments joined by one separator, so each state has its own place
+    // lease is this session's own flag, and at most one holder concerns this line either way
+    const parts = [
+      `\u26c1 fleet: ${idle}/${total} idle`,
+      `slot: ${slotState}`,
+      leaseText(),
+      subagentText(),
+    ];
+    if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.host} holds it`);
+    parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
+    const waiting = queue.filter((q) => q.status === "queued").length;
+    if (waiting || queueActive) parts.push(`queue: ${waiting} waiting${queueActive ? `, ${queueActive} running` : ""}`);
+    if (subagentCount) parts.push(`${subagentCount} subagent(s)`);
+    else if (childKeys.size) parts.push(`${childKeys.size} child(ren)`);
+    if (evicting) parts.push("\u21c4 evicted, migrating");
+    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
+  }
+
+  // a compact one-line description of a candidate for the prompt block, the long rankLine is for /rank
+  function briefLine(c: RankedCandidate): string {
+    // the content-hash server id is useless to a model that wants to pin a box, so show the name it would type
+    const bits = [displayKey(c.key)];
+    if (c.nCtx) bits.push(`ctx ${Math.round(c.nCtx / 1024)}k`);
+    if (c.measuredTps) bits.push(`${Math.round(c.measuredTps)} tok/s`);
+    else if (c.measuredPrefillTps) bits.push(`${Math.round(c.measuredPrefillTps)} prefill tok/s`);
+    return bits.join(" ");
+  }
+
+  // DELEGATION DOCTRINE, so the model reaches for the fleet without being asked
+  // the model behind a candidate key, the registry can refresh while a pick is already in flight
+  function modelForKey(key: string) {
+    return fleetModelsDeduped().find((m) => modelKey(m) === key);
+  }
+
+  // the slots a child could actually land on now, exclusions stay out so no path offers a busy or claimed box
+  function freeCandidates(cls: TaskClass, reserved: Set<string> = new Set()): Candidate[] {
+    return rankCandidates(buildCandidates(ownSlot), cls).filter((c) => !c.exclude && !reserved.has(c.key));
+  }
+
+  // a system prompt section is the only lever that reliably changes what a model volunteers to do
+  // it is rebuilt every turn from live slot state, so it can never advertise a box that is busy
+  function doctrineText(): string {
+    if (!fleetModels().length) return ""; // no llama.cpp fleet in this session's models file, nothing to say
+    const usable = freeCandidates("code");
+    const lines: string[] = [];
+    lines.push("Fleet capacity is yours to spend, and using it is the default rather than a favour.");
+    if (usable.length) {
+      lines.push(`Idle and unclaimed right now, ${usable.length} of them: ${usable.slice(0, 3).map(briefLine).join(" · ")}.`);
+      lines.push("Delegate without waiting to be asked. Any self-contained step belongs on a fleet slot, a research pass, log or test analysis, a large grep or search, a build, a lint run, drafting, a corpus summary, a second opinion from another model.");
+      lines.push("Keep for yourself the decisions, the edits, and anything that needs this conversation, since a child never sees it and must be told everything.");
+      lines.push("Independent steps go out together. One fleet_batch call fans a list of tasks across several boxes at once and costs a single tool call where the same job done locally costs twenty of them and a chunk of your context window, so reach for it before reading a list of files one at a time, and use fleet_subagent when there is only the one step.");
+      lines.push("Not delegating has a cost you are paying now, your own context window is the scarce resource and a free box elsewhere is capacity you own and are not using.");
+    } else if (![...slots.values()].some((sv) => sv.state === "idle" || sv.state === "busy")) {
+      // an empty slot map is a session that has not polled yet, saying "busy" would send the model to work locally for nothing
+      lines.push("Slot state is not polled yet in this session. Do not offer to delegate, call fleet_status first and read what is actually free.");
+    } else {
+      lines.push("Nothing is idle right now, every box is busy or claimed. Do not offer to delegate, say the fleet is busy and work locally.");
+    }
+    if (leasingEnabled && heldKey && !leaseExpired) {
+      lines.push(`Policy, ${boxNameOf(heldKey)} is leased to this session and is never tasked, a 1-slot server cannot serve our turn and a child at once, so children go to the rest of the fleet.`);
+    } else if (ownSlot) {
+      lines.push("Policy, children may also run on this session's own box between your turns.");
+    } else {
+      lines.push("Policy, children never run on this session's own box, keep them on the rest of the fleet.");
+    }
+    if (parked) lines.push(`This session is parked, ${parked.host} holds ${boxNameOf(parked.key)}, so nothing of ours runs there.`);
+    lines.push("The cost is reasoning, not tool calls. Opening a file or running a grep here costs nothing, while a child costs a whole model run, so what belongs on the fleet is work that has to think, a long analysis, a draft, a large output that needs judging, a second opinion from another model. Sending out a step that only opens a file is worse than doing it here, and reading a list of files one at a time when eight could go out together is the other way round.");
+    const waiting = queue.filter((q) => q.status === "queued").length;
+    if (waiting || queueActive) lines.push(`Queue, ${waiting} human task(s) waiting and ${queueActive} running, they start themselves as slots free.`);
+    return lines.join("\n");
+  }
+
+  function queueSummary(): string {
+    if (!queue.length) return "queue is empty, /lease queue <task> adds work that starts when a slot frees";
+    return `queue (${queue.length}):\n` + queue.map((q) => `  #${q.id} ${q.status} · ${q.cls} · ${q.task.slice(0, 70)}${q.note ? ` · ${q.note}` : ""}`).join("\n");
+  }
+
+  // queued work starts on its own, on the next poll, as soon as a slot is actually free
+  // nothing here invents a task, the tasks are the human's, and the plugin only owns the timing
+  function pumpQueue(): void {
+    const ctx = ctxRef;
+    if (!ctx || !queue.some((q) => q.status === "queued")) return;
+    // a running item already holds a box, and that box must not be offered to the next item before /slots reports it busy
+    const reserved = new Set(queue.filter((q) => q.status === "running" && q.key).map((q) => q.key as string));
+    while (queueActive < cfg.queueParallel) {
+      const next = queue.find((q) => q.status === "queued");
+      if (!next) break;
+      const free = freeCandidates(next.cls, reserved)[0];
+      const model = free ? modelForKey(free.key) : undefined;
+      if (!model) break; // still saturated, retried on the next poll at no cost
+      queueActive++;
+      reserved.add(free.key);
+      next.status = "running";
+      next.key = free.key;
+      next.note = `running on ${free.key}`;
+      const childSid = `${self.sessionId}-queue-${next.id}-${Date.now().toString(36)}`;
+      void runSubagent(model, next.task, next.cwd, 1_800_000, undefined, undefined, childSid)
+        .then((r) => {
+          next.status = r.code === 0 ? "done" : "failed";
+          next.note = `exit ${r.code ?? "killed"} on ${model.provider}/${model.id}`;
+          pi.sendMessage({
+            customType: "fleet-queue-result",
+            content: `[queued task #${next.id} · ${model.provider}/${model.id} · class ${next.cls} · exit ${r.code ?? "killed"}]\n\n${r.text.slice(0, 20000)}`,
+            display: true,
+          });
+        })
+        .catch((e) => {
+          next.status = "failed";
+          next.note = (e as Error).message;
+        })
+        .finally(() => {
+          queueActive--;
+          renderWidget();
+        });
+    }
+    renderWidget();
+  }
+
+  async function tick() {
+    try {
+      await refreshIdentity();
+      const back = await pollSlots();
+      await pollPeers();
+      renderWidget();
+      enforceClaimScope(); // a resumed claim is checked once against what the box really is
+      checkLeaseIdle(); // an unused lease gives the box back, using it again takes it back
+      checkEviction(); // a claim may have appeared on the model we are using
+      checkPark(); // a parked session retries for a landing spot without touching its context
+      pumpQueue(); // queued human work starts itself the moment a slot is free
+      // a box coming back is the only event that changes the ranking on its own, so re-rank and say so
+      if (back.length) await refreshRank(`${back.join(", ")} came back online`);
+    } catch (e) {
+      // a stale ctx retires the loop quietly, while transient fetch or exec failures are tolerated and retried next tick
+      if (isStaleCtxError(e)) stopLoop();
+    }
+  }
+
+  // the ranking is recomputed when it really changes, at session start and when a server comes back, and cached for /lease status
+  let lastRank: { at: number; trigger: string; klass: TaskClass; best?: RankedCandidate } | undefined;
+
+  async function refreshRank(trigger: string): Promise<void> {
+    const ctx = ctxRef;
+    if (!ctx) return;
+    const klass: TaskClass = "code"; // no task text, what a general dispatch wants
+    const best = rankCandidates(buildCandidates(ownSlot), klass)[0];
+    lastRank = { at: Date.now(), trigger, klass, best };
+    safeNotify(
+      ctx,
+      `slice-of-pi: fleet ranked (${trigger}) — ${best ? `best free slot ${rankLine(best)}` : "no idle, unclaimed slot right now"}`,
+      "info",
+    );
+    renderWidget();
+  }
+
+  function startLoop(): Promise<void> {
+    if (pollTimer) clearInterval(pollTimer);
+    // returned so session_start can await it, a doctrine built before the first poll would call a free fleet busy
+    const first = tick();
+    pollTimer = setInterval(() => void tick(), cfg.pollMs);
+    pollTimer.unref?.();
+    return first;
+  }
+
+  // MODEL GUARD
+
+  async function bounce(model: any, previousModel?: any) {
+    const ctx = ctxRef;
+    if (!ctx) return;
+    const key = modelKey(model);
+    const other = leasedByOther(key);
+    if (!other) return;
+    if (typeof ctx.ui?.notify !== "function") return;
+    ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)}`, "error");
+    reverting = true;
+    try {
+      const free = (m: any) => !leasedByOther(modelKey(m));
+      const target = previousModel && free(previousModel) ? previousModel : ctx.modelRegistry.getAll().find((m) => isFleetHost(m.baseUrl) && free(m));
+      if (target) {
+        await pi.setModel(target);
+        ctx.ui.notify(`slice-of-pi: reverted to ${displayKey(modelKey(target))} (that model is free)`, "info");
+      } else {
+        ctx.ui.notify("slice-of-pi: every fleet model is claimed. Run /rank to see who holds them.", "error");
+      }
+    } finally {
+      reverting = false;
+    }
+  }
+
+  // EVICTION
+
+  // where we can move to, ranked by fit rather than the dispatch score
+  // fit is the window a server actually runs, how close its weights are to the ones this conversation was built on, then quality and speed
+  // locality weighs lightly because a migration lands inside a live conversation
+  // availability is a gate and not a score, only idle, unclaimed and reachable servers are landing spots
+  // a worse-fit idle box beats a perfect-fit busy one, since busy means waiting while a slightly worse model works right now
+  // capacity is not a gate, compaction already guarantees the conversation fits, so a small window stays a valid last resort
+  function migrationTarget(fromKey: string): { model?: any; ranked: RankedCandidate[] } {
+    const ctx = ctxRef;
+    if (!ctx) return { ranked: [] };
+    const ranked = rankForFit(buildCandidates(false), "code").filter((c) => c.key !== fromKey);
+    for (const c of ranked) {
+      if (c.exclude) continue; // busy, claimed or unreachable is never a landing spot
+      const m = ctx.modelRegistry.getAll().find((mm: any) => modelKey(mm) === c.key);
+      if (m) return { model: m, ranked };
+    }
+    // fleet only, a cloud or API model is never a landing spot
+    // a session with nowhere to go parks visibly rather than being moved onto another class of model
+    return { ranked };
+  }
+
+  // why a landing spot was picked and what the runner-up lacked, in names
+  function migrationWhy(ranked: RankedCandidate[], pickedKey: string): string {
+    const picked = ranked.find((r) => r.key === pickedKey);
+    if (!picked) return "";
+    const bits = [
+      `fit ${picked.fit?.toFixed(1) ?? "?"}/10`,
+      `${ctxLabel(picked.nCtx)}${picked.capacity === undefined ? "" : ` cap ${picked.capacity.toFixed(0)}/10`}`,
+      `same ${picked.same?.toFixed(0) ?? "?"}/10`,
+      `perf ${picked.perf.toFixed(1)}/10`,
+      picked.kind,
+    ];
+    const runner = ranked.find((r) => !r.exclude && r.key !== pickedKey);
+    const skipped = runner ? ` · next ${displayKey(runner.key)} fit ${runner.fit?.toFixed(1) ?? "?"}` : "";
+    return ` [${bits.join(" · ")}]${skipped}`;
+  }
+
+  // IDLE-RELEASE
+
+  // only activity on the key we claim counts as use of the claimed box, activity on another model must not keep a lease alive
+  const usingHeldKey = () => !!heldKey && !!ctxRef?.model && modelKey(ctxRef.model) === heldKey;
+  const childOnHeldKey = () => !!heldKey && [...childKeys.values()].some((k) => k === heldKey);
+
+  // stamp real use of the claimed box, the timestamp every peer judges by
+  function noteLeaseUse(): void {
+    if (!leasingEnabled || !heldKey) return;
+    lastLeaseUseAt = Date.now();
+  }
+
+  // runs on the poll timer and not on an agent turn, since an idle session has no turn that could notice anything
+  // peers make the same judgement from the published timestamp, so neither side waits for the idle holder
+  function checkLeaseIdle(): void {
+    const now = Date.now();
+    for (const [k, t] of [...fledAt]) if (now - t > FLEE_MEMORY_MS) fledAt.delete(k);
+    for (const [k, t] of [...parkedNoted]) if (now - t > FLEE_MEMORY_MS) parkedNoted.delete(k);
+    if (!leasingEnabled || !heldKey) return;
+
+    // real GPU use on the leased box refreshes the window, our own turn, a child of ours running there, or that slot busy while ours is in flight
+    // a foreign job on the box is not our use, and holding a lease because of it would be dishonest
+    if ((usingHeldKey() && ourTurnActive()) || childOnHeldKey()) lastLeaseUseAt = now;
+
+    if (leaseExpired) {
+      // in use again inside the window takes it back, and anyone who moved in is pushed out by their own eviction path
+      if (autoRelease && now - lastLeaseUseAt < leaseIdleMs) reclaimLease();
+      return;
+    }
+    if (!autoRelease) return;
+    if (now - lastLeaseUseAt <= leaseIdleMs) return;
+
+    leaseExpired = true;
+    try {
+      ctxRef?.ui.notify(
+        `⚑ auto-released ${displayKey(heldKey)} after ${minsOf(leaseIdleMs)} unused — every session can use it now. Using it again re-claims it (whoever moved in gets compacted and migrated).`,
+        "info",
+      );
+    } catch {
+      /* stale ctx, the flags still hold and the loop is stopping anyway */
+    }
+    renderWidget();
+  }
+
+  function reclaimLease(): void {
+    if (!heldKey) return;
+    leaseExpired = false;
+    const rivals = holdersOf(heldKey);
+    try {
+      if (rivals.length) {
+        ctxRef?.ui.notify(
+          `⚑ ${displayKey(heldKey)} is in use again — re-claiming it from ${peerWho(rivals[0])}. They are now the ones being pushed out: compact, then migrate.`,
+          "warning",
+        );
+      } else {
+        ctxRef?.ui.notify(`slice-of-pi: re-claimed ${displayKey(heldKey)} (idle-released, in use again)`, "info");
+      }
+    } catch {
+      /* stale ctx */
+    }
+    renderWidget();
+  }
+
+  // The landing spot comes from evictOrPark, so compaction only ever runs on a move that has
+  // somewhere to land, and a full fleet costs the conversation nothing.
+  function flee(key: string, holder: PeerSession, target: any): void {
+    const ctx = ctxRef;
+    if (!ctx || evicting || !target) return;
+    evicting = true;
+    // remember the departure so one claim does not chase us twice
+    // only for RE_FLEE_MS, since a holder that auto-released and then re-claimed the same box is a new claim
+    fledAt.set(`${key}|${holder.sessionId}`, Date.now());
+    const who = peerWho(holder);
+    const { ranked } = migrationTarget(key);
+    let migrated = false; // exactly one migration per eviction, watchdog or not
+    const finish = (note: string) => {
+      if (migrated) return;
+      migrated = true;
+      reverting = true; // our own move must not drag an armed lease onto the new model
+      void pi
+        .setModel(target)
+        .then(() => {
+          reverting = false;
+          evicting = false;
+          parked = undefined; // parked only until there is somewhere to go
+          safeNotify(
+            ctx,
+            `slice-of-pi: evicted from ${displayKey(key)} by ${who}${note} \u2192 migrated to ${displayKey(modelKey(target))}${migrationWhy(ranked, modelKey(target))}`,
+            "info",
+          );
+          pi.appendEntry(entryType("evict"), { from: key, by: holder.sessionId, to: modelKey(target), note });
+        })
+        .catch((e: unknown) => {
+          reverting = false;
+          evicting = false;
+          safeNotify(ctx, `slice-of-pi: eviction migration to ${displayKey(modelKey(target))} failed: ${(e as Error).message}`, "error");
+        });
+    };
+
+    const need = compactionNeeded(target);
+    ctx.ui.notify(
+      `⚑ ${displayKey(key)} was leased by ${who} — ${need.compact ? "leaving on our terms, compacting first" : "moving as we are, no compaction needed"}${need.note}`,
+      "warning",
+    );
+    if (need.compact && typeof ctx.compact === "function") {
+      const watchdog = setTimeout(() => {
+        safeNotify(ctx, `slice-of-pi: compaction is still queued behind ${who} on that 1-slot server — migrating now; run /compact afterwards if you want it tighter`, "warning");
+        finish(" (compaction left queued)");
+      }, EVICT_COMPACT_WAIT_MS);
+      ctx.compact({
+        customInstructions:
+          "Summarise the working state so it survives a switch to a different model: the goal, decisions and why, file paths and identifiers touched, commands run with their results, and open questions. Keep paths, identifiers and error strings verbatim.",
+        onComplete: () => {
+          clearTimeout(watchdog);
+          finish(" (compacted)");
+        },
+        onError: (err: Error) => {
+          clearTimeout(watchdog);
+          ctx.ui.notify(`slice-of-pi: compaction failed (${err.message}) — migrating anyway; run /compact when idle`, "warning");
+          finish(" (compaction failed)");
+        },
+      });
+      return;
+    }
+    finish(need.compact ? " (no compaction available)" : "");
+  }
+
+  // tokens this conversation holds on its current model, taken from the last assistant turn's
+  // usage, where input plus cache reads is what occupies the window and output is what grew it
+  // a compaction entry stops the scan, since anything older than it is bigger than the session now is
+  function contextTokens(): number | undefined {
+    const sm: any = ctxRef?.sessionManager;
+    const ents: any[] = typeof sm?.getBranch === "function" ? sm.getBranch() : typeof sm?.getEntries === "function" ? sm.getEntries() : [];
+    for (let i = ents.length - 1; i >= 0; i--) {
+      const e = ents[i];
+      if (e?.type === "compaction") return undefined;
+      const u = e?.type === "usage" ? e.usage : e?.message?.role === "assistant" ? e.message.usage : undefined;
+      if (!u) continue;
+      const n = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) + (u.output ?? 0);
+      if (n > 0) return n;
+    }
+    return undefined;
+  }
+
+  // the window the landing box is actually running, which is what has to hold the conversation,
+  // not the window its file was built for
+  function landingWindow(m: any): number | undefined {
+    return slots.get(identityOf(m?.provider))?.nCtx ?? evidenceOf(m)?.nCtx ?? m?.contextWindow ?? undefined;
+  }
+
+  function kOf(n: number): string {
+    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+  }
+
+  // Compaction is only worth what it costs when the conversation would crowd the box it lands on.
+  // A conversation within COMPACTION_FILL of that box's running window moves exactly as it is,
+  // since a summary loses paths and identifiers and burns a generation on the box being left.
+  function compactionNeeded(target: any): { compact: boolean; note: string } {
+    const tokens = contextTokens();
+    const win = landingWindow(target);
+    if (!tokens || !win) return { compact: true, note: " — context size unknown, compacting to be safe" };
+    const pct = Math.round((tokens / win) * 100);
+    if (tokens <= COMPACTION_FILL * win) return { compact: false, note: ` — ${kOf(tokens)} of ${kOf(win)} there is ${pct}% of its window` };
+    return { compact: true, note: ` — ${kOf(tokens)} of ${kOf(win)} there is ${pct}% of its window` };
+  }
+
+  // Park or leave, decided before anything is destroyed.
+  // Compaction is lossy and it costs a real generation on the very box we are being pushed
+  // off, so it runs only once a landing spot exists.
+  function evictOrPark(key: string, holder: PeerSession): void {
+    const ctx = ctxRef;
+    if (!ctx || evicting) return;
+    const { model: target } = migrationTarget(key);
+    if (target) return flee(key, holder, target);
+    park(key, holder);
+  }
+
+  // No box in the fleet is free, so we stay here as a guest with no compaction and no move.
+  // Nothing of ours runs on this box, children included, since the holder's claim excludes it
+  // from every candidate list, and the poll loop re-checks for a landing spot cheaply.
+  function park(key: string, holder: PeerSession): void {
+    const ctx = ctxRef;
+    if (!ctx) return;
+    const now = Date.now();
+    const stamp = `${key}|${holder.sessionId}`;
+    parked = { key, holderId: holder.sessionId, short: peerShort(holder), host: holder.hostname || holder.ip, since: now };
+    fledAt.set(stamp, now);
+    if (!parkedNoted.has(stamp)) {
+      parkedNoted.set(stamp, now);
+      const { ranked } = migrationTarget(key);
+      safeNotify(
+        ctx,
+        `slice-of-pi: ${displayKey(key)} is leased by ${parked.short} and no box in the fleet is free \u2014 parked here without compacting, nothing of ours runs on it, and this session moves itself as soon as a box frees${blockedWhy(ranked)}`,
+        "warning",
+      );
+    }
+    renderWidget();
+    pi.appendEntry(entryType("park"), { at: key, by: holder.sessionId });
+  }
+
+  // one clause naming what is in the way, so the notice is actionable without /rank
+  function blockedWhy(ranked: RankedCandidate[]): string {
+    const reasons = new Map<string, number>();
+    for (const c of ranked) {
+      if (!c.exclude) continue;
+      const why = c.exclude.includes("claimed by") ? "leased" : c.exclude.startsWith("busy") ? "busy" : "unreachable";
+      reasons.set(why, (reasons.get(why) ?? 0) + 1);
+    }
+    const parts = [...reasons.entries()].map(([why, n]) => `${n} ${why}`);
+    return parts.length ? ` \u2014 ${parts.join(", ")}` : "";
+  }
+
+  // runs on the poll timer while parked, a retry costs nothing and destroys nothing
+  // the moment a box frees, the conversation is moved, compacted only if it has to be
+  function checkPark(): void {
+    const ctx = ctxRef;
+    if (!ctx || !parked || evicting) return;
+    if (modelKey(ctx.model) !== parked.key) {
+      parked = undefined; // the human picked another model, nothing left to retry
+      renderWidget();
+      return;
+    }
+    const holder = leasedByOther(parked.key);
+    if (!holder) {
+      const was = parked;
+      parked = undefined;
+      // the claim is over, so forget that we ever fled it, a later claim by the same session
+      // is a new claim and must be judged again rather than swallowed by the reflee window
+      fledAt.delete(`${was.key}|${was.holderId}`);
+      parkedNoted.delete(`${was.key}|${was.holderId}`);
+      safeNotify(ctx, `slice-of-pi: ${displayKey(was.key)} is no longer leased, it is yours to use again`, "info");
+      renderWidget();
+      return;
+    }
+    const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : !agentActive;
+    if (!idle) return; // never compact mid-turn
+    const { model: target } = migrationTarget(parked.key);
+    if (!target) return; // still full, stay parked, no notice and no compaction
+    fledAt.delete(`${parked.key}|${parked.holderId}`); // this move waited for a box, the old claim does not block it
+    flee(parked.key, holder, target);
+  }
+
+  // called from the poll loop and from agent_settled, when a foreign session now claims the model we are talking on
+  function checkEviction(): void {
+    const ctx = ctxRef;
+    if (!ctx?.model || evicting) return;
+    // eviction is for a session a human is actually using
+    // a headless one-shot has no long-lived context worth preserving and nobody to watch it leave, so it would only churn
+    // it still sees claims and is still refused them in /models
+    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    const key = modelKey(ctx.model);
+    // our claim is armed, and that includes the idle-released case where nothing of ours is running, so there is nothing to compact or migrate
+    // we stay put instead of drifting off a box we merely lent out, since checkLeaseIdle re-claims it on next use
+    if (leasingEnabled && heldKey === key) return;
+    const holder = leasedByOther(key);
+    if (!holder) return;
+    const last = fledAt.get(`${key}|${holder.sessionId}`);
+    if (last && Date.now() - last < RE_FLEE_MS) return; // just left this exact claim
+    // ctx.compact aborts whatever the agent is doing, so never fire it mid-turn
+    const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : !agentActive;
+    if (!idle) {
+      pendingEvict = { key, holder };
+      return;
+    }
+    evictOrPark(key, holder);
+  }
+
+  // SUBAGENTS
+
+  const batchSchema = {
+    type: "object",
+    required: ["tasks"],
+    additionalProperties: false,
+    properties: {
+      tasks: {
+        type: "array",
+        minItems: 1,
+        maxItems: 8,
+        description: "Independent tasks to run at the same time, one per box",
+        items: {
+          type: "object",
+          required: ["task"],
+          additionalProperties: false,
+          properties: {
+            task: { type: "string", description: "One focused, self-contained task, a child never sees this conversation" },
+            cwd: { type: "string", description: "Working directory for this task (default: this session's cwd)" },
+            timeout: { type: "number", description: "Timeout in seconds for this task (default 600)" },
+            task_class: {
+              type: "string",
+              enum: ["auto", "reasoning", "code", "research", "writing", "light"],
+              description: "What this task needs from a model, auto infers it from the text",
+            },
+          },
+        },
+      },
+    },
+  };
+
+  const subagentSchema = {
+    type: "object",
+    required: ["task"],
+    additionalProperties: false,
+    properties: {
+      task: { type: "string", description: "The task for the subagent to complete autonomously" },
+      task_class: {
+        type: "string",
+        enum: ["auto", "reasoning", "code", "research", "writing", "light"],
+        description: 'What the task needs from the remote model. "auto" (default) infers from the task text. reasoning → biggest/best-quant model wins; research/light → fastest idle slot wins; code/writing balance both. Locality: LAN slots outrank tailnet slots, weighted more for interactive/light tasks.',
+      },
+      model: { type: "string", description: "Pin a fleet model (provider, provider/id, or name substring). Must be idle and unclaimed." },
+      allow_own_slot: {
+        type: "boolean",
+        description:
+          "Ask for this session's own model/server as the target. This is a HUMAN policy flag (the \"Subagents\" row in /lease, default remote) and you cannot open it: if the setting is off the flag is ignored and the result says so. Our llama.cpp servers are 1-slot, so an own-slot child evicts your prefix cache and your next turn re-prefills the conversation — never a speed win. If the setting is off and every remote slot is busy, do the work yourself or ask the user to enable it; do not set this hoping to get past the setting.",
+      },
+      cwd: { type: "string", description: "Working directory for the subagent (default: this session's cwd)" },
+      timeout: { type: "number", description: "Timeout in seconds (default 600)" },
+    },
+  };
+
+  // best performance for the task class plus locality wins, and the full ranking comes back so callers can explain why nothing was usable
+  function pickIdleSlot(pin?: string, taskClass: TaskClass = "code", includeOwn = false): { model: { provider: string; id: string } | undefined; ranked: RankedCandidate[]; chosen?: RankedCandidate } {
+    let cands = buildCandidates(includeOwn);
+    if (pin) {
+      // a pin is a human name like gpu-a or gpu-a_vpn, while candidate keys carry the content-hash server id
+      // match every address name that folds into the candidate's server, so either spelling finds the one entry
+      const want = pin.toLowerCase();
+      const namesFor = (key: string): string[] => {
+        const id = key.slice(0, key.indexOf("/") > 0 ? key.indexOf("/") : key.length);
+        const out = [id, nameById.get(id) ?? id];
+        for (const [prov, pid] of idByProvider) if (pid === id) out.push(prov);
+        for (const m of fleetModels()) if (modelKey(m) === key && m.name) out.push(m.name);
+        return out.map((s) => String(s).toLowerCase());
+      };
+      cands = cands.filter((c) => namesFor(c.key).some((n) => n.includes(want)));
+    }
+    const ranked = rankCandidates(cands, taskClass);
+    const chosen = ranked.find((c) => !c.exclude && !reservedKeys.has(c.key));
+    const model = chosen ? modelForKey(chosen.key) : undefined;
+    return { model, ranked, chosen };
+  }
+
+  function runSubagent(model: { provider: string; id: string }, task: string, cwd: string, timeoutMs: number, onUpdate?: (r: { content: { type: "text"; text: string }[]; details: unknown }) => void, signal?: AbortSignal, childSid?: string) {
+    return new Promise<{ text: string; code: number | null; killed: boolean }>((resolveP, reject) => {
+      const bin = envOf("BIN") || "pi";
+      // register the child before it starts, since its whole purpose on our own slot is GPU work on the key we lease
+      // a peer must be able to see through childSids that it is ours and not a competing holder
+      const childKey = `${identityOf(model.provider)}/${model.id}`;
+      const onHeld = !!heldKey && childKey === heldKey;
+      if (childSid) childKeys.set(childSid, childKey);
+      // a child on the leased box is use of it, so the lease must not idle-release out from under its own running work
+      if (onHeld) noteLeaseUse();
+      const release = () => {
+        if (childSid) childKeys.delete(childSid);
+        if (onHeld) noteLeaseUse(); // the work finished on our box, recently
+      };
+      const child = spawn(bin, ["-p", "--no-session", "--no-extensions", "--model", `${model.provider}/${model.id}`, "--", task], {
+        cwd,
+        signal,
+        // a child that ever announces itself carries our lineage, so peers can attribute it to this session
+        env: process.env,
+      });
+      let out = "";
+      let err = "";
+      let lastPush = 0;
+      child.stdout?.on("data", (d) => {
+        out += d;
+        const now = Date.now();
+        if (onUpdate && now - lastPush > 2000) {
+          lastPush = now;
+          onUpdate({ content: [{ type: "text", text: `subagent on ${model.provider}/${model.id} running…\n${out.slice(-2000)}` }], details: { running: true } });
+        }
+      });
+      child.stderr?.on("data", (d) => {
+        err += d;
+      });
+      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        release();
+        reject(e);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        release();
+        resolveP({ text: out.trim() || (err.trim() ? `stderr:\n${err.trim()}` : "(no output)"), code, killed: code === null });
+      });
+    });
+  }
+
+  // REGISTRATION
+
+  pi.registerTool({
+    name: "fleet_status",
+    label: "Fleet status",
+    description:
+      "Live tailscale fleet state: which provider slots are idle/busy/unreachable right now, which models other sessions have claimed exclusively, what this session claims, and whether this session's own server is available as a subagent target. Claims whose holder has not used the box inside its own idle window are auto-released and are NOT listed as claims (that slot is free). Read this before delegating work or choosing a fleet model. Cheap and refreshed on demand.",
+    promptSnippet: "check which cluster machines are idle and which models are claimed via fleet_status",
+    promptGuidelines: [
+      "Call fleet_status before delegating with fleet_subagent if you do not know what is idle right now; fleet_subagent picks automatically, so do not poll fleet_status repeatedly.",
+    ],
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      await tick();
+      const lines: string[] = [];
+      for (const s of [...slots.values()].sort((a, b) => a.provider.localeCompare(b.provider))) {
+        const cell = s.busy !== null && s.slots !== null ? `${s.busy}/${s.slots} busy` : s.state;
+        const speed = s.prefillTps ? ` · ${Math.round(s.prefillTps)} prefill tok/s` : "";
+        let via = "";
+        try {
+          if (s.via && s.via !== s.provider && s.url) {
+            const h = new URL(s.url).hostname;
+            via = ` · via ${hostKind(h)} ${h}`; // reached over the twin's address
+          }
+        } catch {
+          /* url unparseable, omit */
+        }
+        const cap = s.nCtx ? ` \u00b7 ${ctxLabel(s.nCtx)}` : "";
+        const reach = s.kind && s.kind !== "loopback" && s.kind !== "lan" ? " \u00b7 VPN only, not leasable" : "";
+        lines.push(`${s.provider}: ${s.state} (${cell}${cap}${speed}${via}${reach})${s.error ? ` ${s.error}` : ""}`);
+      }
+      // an idle-released peer claim is not a claim, that slot is free
+      const claims = [...peers.values()].filter((r) => claimOf(r));
+      lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} (${r.hostname || r.ip})`).join(", ")}` : "claimed by others: none");
+      lines.push(
+        !leasingEnabled || !heldKey
+          ? `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`
+          : leaseExpired
+            ? `this session idle-released ${displayKey(heldKey)} — not blocking anyone, and using it again takes it back (whoever is on it then compacts and migrates)`
+            : `this session claims ${displayKey(heldKey)} on model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"}`,
+      );
+      // show our own server too, with the own-slot flag on it is a legitimate target
+      // rankLine spells out its price of queueing behind your turn and evicting your prefix cache, so the choice is informed
+      lines.push(
+        `subagents: ${ownSlot ? "local+remote — this session's own server is a valid target" : "remote — human setting, subagents run on other machines only, allow_own_slot cannot open this and only the user sets it in /lease"}`,
+      );
+      if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back unless the human set /lease sends allow`);
+      lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
+      // where a live conversation would land if it moved, fit of window capacity and how close the weights are
+      // availability is the gate, so this never suggests a busy box
+      const fitAll = rankForFit(buildCandidates(false), "code");
+      const fitBest = fitAll.find((r) => !r.exclude);
+      lines.push(`best fit for this conversation to live on: ${fitBest ? rankLine(fitBest) : "nothing free"}`);
+      if (fitBest) {
+        const why = fitAll.filter((r) => !r.exclude && r.key !== fitBest.key).slice(0, 2).map((r) => `${displayKey(r.key)} fit ${r.fit?.toFixed(1) ?? "?"}`);
+        if (why.length) lines.push(`  runners-up: ${why.join(" · ")}`);
+      }
+      lines.push(...rankSection("code", 8, true));
+      return { content: [{ type: "text", text: lines.join("\n") || "no fleet providers found" }], details: undefined };
+    },
+  });
+
+  pi.registerTool({
+    name: "fleet_subagent",
+    label: "Fleet subagent",
+    description:
+      [
+        "Default to this for delegable work, free fleet capacity is wasted capacity and it is yours to spend.",
+        "Runs one focused task to completion on an idle slot elsewhere in the tailscale cluster, a headless pi with full tools, and waits for its result. Several calls in one turn run at the same time on different boxes.",
+        "Leave the choice of box to the plugin or pin one with `model`. Candidates are ranked by performance for the task class, quant and size quality against measured tokens-per-second, reasoning favours the biggest best-quant model while research and light favour the fastest slot, then locality, same box over LAN over tailnet, weighted by live RTT. Set task_class or leave auto.",
+        "Reach for it without being asked whenever a step is self-contained, slow, context-heavy or parallelisable, a research pass, log analysis, a test or lint run, a large grep or search, a build, drafting, a corpus summary, a second opinion from another model.",
+        "Keep for yourself the work that needs this conversation, the decisions, the edits, the judgement about what the user asked, and anything you would have to re-explain at the cost of your own context.",
+        "The child does NOT see this conversation, so make each task self-contained with explicit files, a goal, and the shape of the answer you want.",
+        "Synthesize what comes back instead of forwarding a child's conclusions, and when nothing is free say the fleet is busy rather than retrying in a loop.",
+        'Running a child on this session\'s own box is a human decision, it happens only when "Subagents" is set to local+remote in /lease. allow_own_slot may ask and cannot open that setting, and on a 1-slot server it evicts this session\'s prefix cache, so it is context hygiene and never a speed win.',
+      ].join(" "),
+    promptSnippet: "delegate self-contained or parallel work to idle cluster machines via fleet_subagent, prefer it over local grinding",
+    promptGuidelines: [
+      "Default to fleet_subagent for self-contained work while the fleet has an idle slot, since doing locally what a free box could do wastes capacity you own and spends the context window you need for judgement.",
+      "When two or more steps are independent, dispatch them all in one turn, they run at the same time on different machines, and parallel children beat one long local grind.",
+      "Keep local the work that needs this conversation, the decisions, the edits, and anything you would have to re-explain to a child.",
+      "Call fleet_status if you do not know what is idle right now, but do not poll it repeatedly, fleet_subagent picks the box itself.",
+      "Make each task self-contained and give independent calls distinct scopes or perspectives, a child never sees this conversation.",
+      "Synthesize results yourself rather than reporting a child's opinion as fact.",
+      'If nothing is idle, say the fleet is busy and do the work yourself or ask the user to set "Subagents" to local+remote in /lease. Do not pass allow_own_slot to get past that setting, it is the human\'s GPU policy and a disabled setting is enforced, not advisory.',
+    ],
+    parameters: subagentSchema,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      ctxRef = ctx;
+      const cls: TaskClass = params.task_class && params.task_class !== "auto" ? (params.task_class as TaskClass) : classifyTaskText(params.task);
+      // the own slot is a human policy call in /lease, default off
+      // the model's allow_own_slot can be ignored but never honoured on top of a disabled setting, and the result says so
+      const blockedOwnAsk = params.allow_own_slot === true && !ownSlot;
+      const ownNote = blockedOwnAsk
+        ? "\n\n(allow_own_slot ignored: this session's /lease Subagents setting is remote. That is a human decision — the user sets it to local+remote; you cannot.)"
+        : "";
+      const { model, ranked, chosen } = pickIdleSlot(params.model, cls, ownSlot);
+      if (!model) {
+        const head = params.model
+          ? `no idle/unclaimed candidate matches "${params.model}" for task class "${cls}"`
+          : `no fleet slot is idle and unclaimed right now (task class "${cls}")`;
+        return {
+          isError: true,
+          content: [{ type: "text", text: [head + ":", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n") + ownNote }],
+          details: undefined,
+        };
+      }
+      subagentCount++;
+      renderWidget();
+      const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-${subagentCount}`;
+      try {
+        const r = await runSubagent(model, params.task, params.cwd || ctx.cwd, (params.timeout ?? 600) * 1000, onUpdate, signal, childSid);
+        const own = ctxRef?.model ? modelKey(ctxRef.model) === modelKey(model) : false; // canonical form, so twins match too
+        const caveat = own
+          ? "\n\n(note: ran on your own 1-slot server between your turns — that evicted your prefix cache; your next turn re-prefills the conversation. /lease Subagents is set to local+remote in this session, so this was allowed; turn it off in /lease if you do not want it.)"
+          : "";
+        return {
+          isError: r.code !== 0,
+          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}${ownNote}` }],
+          details: { provider: model.provider, model: model.id, cwd: params.cwd || ctx.cwd, exit: r.code, taskClass: cls, score: chosen?.score, locality: chosen?.kind },
+        };
+      } catch (e) {
+        return { isError: true, content: [{ type: "text", text: `subagent failed: ${(e as Error).message}` }], details: undefined };
+      } finally {
+        subagentCount--;
+        childKeys.delete(childSid);
+        renderWidget();
+      }
+    },
+  });
+
+  // one call fans a set of independent steps out across several boxes at once
+  // this is the point of the plugin, work that costs twenty local tool calls costs one call here
+  pi.registerTool({
+    name: "fleet_batch",
+    label: "Fleet batch",
+    description:
+      [
+        "Dispatch a set of independent tasks to the fleet in one call, each to its own idle slot, all running at the same time.",
+        "One call replaces many, so a job that would take twenty local reads and greps costs a single tool call and the boxes work in parallel.",
+        "Give 1 to 8 tasks, each self-contained with explicit files, a goal, and the shape of the answer, since a child never sees this conversation.",
+        "Give each task a distinct scope, two tasks reading the same thing is one task.",
+        "Tasks past the free capacity come back as not run, and another call finishes them.",
+        "Nothing runs on this session's own box unless the human set Subagents to local+remote.",
+        "Synthesize what comes back, a child's conclusion is not a fact until you have checked it.",
+      ].join(" "),
+    promptSnippet: "fan a set of independent tasks out to the fleet in one call via fleet_batch instead of grinding many local tool calls",
+    promptGuidelines: [
+      "Reach for fleet_batch before grinding through a list of files, repos or logs locally, one fan-out call beats twenty local reads and spends far less of your context window.",
+      "Read every task in the batch before calling, a child cannot ask what you meant.",
+      "Give each task a distinct scope so the children do not repeat each other.",
+      "Synthesize the results yourself and say which parts came from a child rather than from your own reading.",
+    ],
+    parameters: batchSchema,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      ctxRef = ctx;
+      const tasks = (params.tasks ?? []) as Array<{ task: string; cwd?: string; timeout?: number; task_class?: string }>;
+      // picks run one at a time so each child lands on a different box, then they all run together
+      const picked: Array<{ model: Model; key: string; q: (typeof tasks)[number]; cls: TaskClass }> = [];
+      const skipped: Array<(typeof tasks)[number]> = [];
+      for (const q of tasks) {
+        const cls: TaskClass = q.task_class && q.task_class !== "auto" ? (q.task_class as TaskClass) : classifyTaskText(q.task);
+        const { model, chosen } = pickIdleSlot(undefined, cls, ownSlot);
+        if (!model || !chosen) {
+          skipped.push(q);
+          continue;
+        }
+        reservedKeys.add(chosen.key);
+        picked.push({ model, key: chosen.key, q, cls });
+      }
+      if (!picked.length) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `nothing is free for a fan-out of ${tasks.length} task(s), the fleet is saturated or unreachable, do it yourself or say the fleet is busy` }],
+          details: undefined,
+        };
+      }
+      subagentCount += picked.length;
+      renderWidget();
+      const runOne = async (m: Model, key: string, q: (typeof tasks)[number], cls: TaskClass, i: number) => {
+        const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
+        try {
+          const r = await runSubagent(m, q.task, q.cwd || ctx.cwd, (q.timeout ?? 600) * 1000, undefined, signal, childSid);
+          return { m, cls, code: r.code, out: r.text || "", err: r.code !== 0 };
+        } catch (e) {
+          return { m, cls, code: -1, out: (e as Error).message, err: true };
+        } finally {
+          reservedKeys.delete(key);
+          childKeys.delete(childSid);
+        }
+      };
+      try {
+        const results = await Promise.all(picked.map((p, i) => runOne(p.model, p.key, p.q, p.cls, i)));
+        const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "killed"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
+        if (skipped.length) blocks.push(`not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${q.task.slice(0, 200)}`).join("\n")}`);
+        return {
+          isError: results.some((r) => r.err),
+          content: [{ type: "text", text: `${results.length} task(s) ran in parallel, ${skipped.length} not run\n\n${blocks.join("\n\n---\n\n")}` }],
+          details: {
+            ran: results.map((r) => ({ provider: r.m.provider, model: r.m.id, exit: r.code, taskClass: r.cls })),
+            notRun: skipped.length,
+            ownSlotAllowed: ownSlot,
+          },
+        };
+      } finally {
+        subagentCount -= picked.length;
+        for (const p of picked) reservedKeys.delete(p.key);
+        renderWidget();
+      }
+    },
+  });
+
+  // every session flag lives behind one /lease menu, applied through the same setters
+  // state persists in the session file so /resume keeps it, and both flags default off
+  function persistFlags(): void {
+    pi.appendEntry(entryType("lease"), {
+      enabled: leasingEnabled,
+      ownSlot,
+      autoRelease,
+      holdSends,
+      leaseIdleMin: Math.round(leaseIdleMs / 60_000),
+    });
+  }
+
+  // Release the claim and keep the lease flag on, so the next box we may claim picks a
+  // claim up again without asking. Nothing is announced as held afterwards.
+  function dropClaim(): string {
+    const was = heldKey ?? "";
+    heldKey = undefined;
+    heldProvider = undefined;
+    heldModelId = undefined;
+    leaseExpired = false;
+    return was;
+  }
+
+  // The lease follows the box this session stands on, it does not outlive the move.
+  // Moving onto a box we may claim takes that box, and moving onto one we may not claim,
+  // a VPN-only entry or a cloud model, releases the box we held and claims nothing.
+  // So a claim never sits on a box we are no longer using, and never on a box this
+  // session has no right to reserve.
+  function moveClaimWithSession(model: any): { moved: boolean; dropped: string } {
+    const was = heldKey ?? "";
+    const scope = leaseScope(model);
+    if (!scope.ok) return { moved: false, dropped: dropClaim() };
+    heldKey = modelKey(model);
+    heldProvider = model.provider;
+    heldModelId = model.id;
+    leaseExpired = false;
+    lastLeaseUseAt = Date.now(); // arriving on a box counts as using it, so the idle window starts here
+    return { moved: true, dropped: was === heldKey ? "" : was };
+  }
+
+  // shared flag setters, used by the /lease menu and by /lease arguments
+  // can this session lock up this server, two gates
+  // gate one, it must be one of our own machines and not a cloud or API model
+  // a cloud model is a shared account rather than a shared GPU, so a stranger claiming it would lock you out with nothing to migrate to
+  // gate two, it must be local to this session, reachable on loopback or LAN, not only over the tailnet
+  // a lease evicts whoever uses the box, so it is only fair when we are standing next to it
+  // leasing a box we reach through a VPN alone would push people off a box they use on their own LAN, and if our VPN drops the claim blocks a machine nobody there can release
+  // both gates read live evidence and never the provider's name
+  // a vpn-named entry can be the tailnet face of a box we also reach on the LAN, and a plain-named entry can be tailnet-only
+  function leaseScope(model: any): { ok: boolean; code: "local" | "cloud" | "vpn-only"; why: string } {
+    const host = safeHost(model?.baseUrl);
+    const kind = host ? hostKind(host) : "remote";
+    const id = identityOf(model?.provider);
+    if (kind === "remote") return { ok: false, code: "cloud", why: `${host || "that model"} is not one of our machines` };
+    if (kind === "loopback" || kind === "lan") return { ok: true, code: "local", why: kind };
+    // a tailnet address, or no url on the entry at all
+    if (tailnetLeaseAllowed()) return { ok: true, code: "local", why: "tailnet (allowTailnetLeases override)" };
+    const ev = localEvidence(id);
+    if (ev.ok) return { ok: true, code: "local", why: `same box, reached locally via ${ev.via}` };
+    // the box is reachable over the tailnet, which is how this session is talking to it, so this is a note and not an error
+    // leasing it would evict people on its LAN whom this session cannot see, while running on it is fine
+    return { ok: false, code: "vpn-only", why: `reached over the tailnet only${ev.twin ? ` (${ev.twin} is its LAN entry, not answering from here)` : ""}` };
+  }
+
+  // the escape hatch is read live so it can be flipped without restarting a session, for tests and one-off overrides
+  // the config file part is read once at startup
+  function tailnetLeaseAllowed(): boolean {
+    return cfg.allowTailnetLease || ["1", "true", "yes"].includes(String(envOf("ALLOW_TAILNET_LEASE") ?? "").toLowerCase());
+  }
+
+  // one-shot check after a resume, a claim armed while resuming onto a model this session
+  // may not claim is dropped once the first poll identifies that box, so no session ever
+  // announces a lease it has no right to hold
+  let pendingStartScopeCheck = false;
+  function enforceClaimScope(): void {
+    if (!pendingStartScopeCheck) return;
+    const ctx = ctxRef;
+    if (!ctx?.model) return;
+    if (!slots.has(identityOf(ctx.model.provider))) return; // nothing learned about this box yet
+    pendingStartScopeCheck = false;
+    if (!leasingEnabled || !heldKey) return;
+    if (leaseScope(ctx.model).ok) return;
+    dropClaim();
+    safeNotify(ctx, `slice-of-pi: lease released, this model is not claimable from here`, "info");
+  }
+
+  // live evidence that a server is local to us, its slot record answered on loopback or LAN
+  function localEvidence(id: string): { ok: boolean; via?: string; twin?: string } {
+    if (!id) return { ok: false };
+    const s = slots.get(id);
+    if (s && (s.kind === "loopback" || s.kind === "lan")) return { ok: true, via: s.via ?? s.provider };
+    const twin = (ctxRef?.modelRegistry.getAll() ?? []).find(
+      (m: any) => identityOf(m.provider) === id && (hostKind(safeHost(m.baseUrl)) === "loopback" || hostKind(safeHost(m.baseUrl)) === "lan"),
+    );
+    return { ok: false, twin: twin?.provider };
+  }
+
+  // resolve what a human typed into /lease or /models, provider/model, a provider taking its first model, or a bare model id
+  // matching uses the names people see in /models and /rank, never the content-hash lease key
+  function resolveModelRef(ref: string, ctx: ExtensionCommandContext): Model | undefined {
+    const all = ctx.modelRegistry.getAll();
+    const needle = ref.trim().replace(/^\/+|\/+$/g, "");
+    if (!needle) return undefined;
+    return all.find((m) => `${m.provider}/${m.id}` === needle) ?? all.find((m) => m.provider === needle) ?? all.find((m) => m.id === needle);
+  }
+
+  // what arming a lease did
+  // off-network is the case the /lease menu greys out, since a model unreachable on the local network is not claimable and the row reads not available
+  type LeaseResult = { ok: boolean; code: "leased" | "released" | "off-network" | "no-model" };
+  const NOT_AVAILABLE = "not available";
+
+  // the claim, its persisted flag, and the move onto it
+  // with an explicit target the claim is set before the switch, otherwise our own guard would bounce us off a model a rival still holds, which is the take-it-back case a human reaches for here
+  async function setLeaseFor(ctx: ExtensionCommandContext, on: boolean, target?: Model): Promise<LeaseResult> {
+    const model = target ?? ctx.model;
+    if (!model) {
+      ctx.ui.notify("slice-of-pi: no model selected", "error");
+      return { ok: false, code: "no-model" };
+    }
+    const key = `${identityOf(model.provider)}/${model.id}`;
+    if (!on) {
+      // name the box that was actually held, which is not the current model when a
+      // claim-by-name armed the target before the switch to it
+      const was = heldKey ?? key;
+      leasingEnabled = false;
+      heldKey = undefined;
+      heldProvider = undefined;
+      heldModelId = undefined;
+      persistFlags();
+      ctx.ui.notify(`slice-of-pi: claim released for ${displayKey(was)}`, "info");
+      renderWidget();
+      return { ok: true, code: "released" };
+    }
+    // one line that is true, a VPN-only box is reachable because we are using it and leasing is simply not offered from here
+    // /rank marks the row with the detail
+    const scope = leaseScope(model);
+    if (!scope.ok) {
+      ctx.ui.notify(
+        scope.code === "vpn-only"
+          ? `slice-of-pi: Not leasing ${displayKey(key)} — this session reaches it over the VPN only`
+          : `slice-of-pi: Unable to lease ${displayKey(key)} — ${scope.why}`,
+        scope.code === "vpn-only" ? "info" : "error",
+      );
+      return { ok: false, code: "off-network" };
+    }
+    // claiming over somebody who already holds it is allowed, that is the human explicitly choosing exclusivity
+    // they are named and they are the ones who move, refused the model in their /models, then compacted and migrated once idle
+    // on a 1-slot box their running turn finishes first and ours queues behind it
+    const others = holdersOf(key);
+    leasingEnabled = true;
+    heldKey = key;
+    heldProvider = model.provider; // what we fingerprint to publish alongside the claim
+    heldModelId = model.id;
+    leaseExpired = false;
+    lastLeaseUseAt = Date.now(); // the window starts now, on the clock peers judge by
+    const rivalNote = others.length
+      ? `\nCurrently on it: ${peerWho(others[0])}. They are now the ones being pushed out — refused in their /models, compacted and migrated when idle. Their running turn finishes first; yours queues behind it.`
+      : "";
+    persistFlags();
+    ctx.ui.notify(
+      leasingEnabled && heldKey
+        ? `slice-of-pi: ${displayKey(heldKey)} is now exclusively yours (announcing on :${myPort ?? "?"}). Other sessions are blocked from it until you release.${rivalNote}
+` +
+          (autoRelease
+            ? `Auto-release ON: if that box goes unused for ${minsOf(leaseIdleMs)} the lease is released (everyone else can use it) and re-claimed when you use it again. Turn auto-release off in /lease if you want it held regardless.`
+            : "Auto-release OFF: the lease is held however long this session sits idle.")
+        : "slice-of-pi: could not claim that model",
+      "info",
+    );
+    // if the claim was for a model we are not on, move this session onto it
+    // the guard sees our own claim and lets the switch through, so the rival is the one that has to move
+    if (target && modelKey(ctx.model) !== key) {
+      await pi.setModel(target);
+      ctx.ui.notify(`slice-of-pi: moved this session onto ${displayKey(key)} to hold it`, "info");
+    }
+    renderWidget();
+    return { ok: true, code: "leased" };
+  }
+
+  function setAutoReleaseFor(ctx: ExtensionCommandContext, on: boolean): void {
+    autoRelease = on;
+    if (!on) leaseExpired = false; // turning it off means hold it, so an expired lease comes back
+    noteLeaseUse();
+    persistFlags();
+    ctx.ui.notify(
+      autoRelease
+        ? `slice-of-pi: auto-release ON — a lease unused for ${minsOf(leaseIdleMs)} is released (others can use the box) and re-claimed when you use it again`
+        : "slice-of-pi: auto-release OFF — the lease is held until you release it, however long you are away",
+      "info",
+    );
+    renderWidget();
+  }
+
+  function setLeaseIdleFor(ctx: ExtensionCommandContext, mins: number): void {
+    leaseIdleMs = snapLeaseIdleMin(mins) * 60_000;
+    leaseExpired = false;
+    noteLeaseUse();
+    persistFlags();
+    ctx.ui.notify(
+      `slice-of-pi: auto-release window is now ${minsOf(leaseIdleMs)} without use of the leased box${autoRelease ? "" : " (auto-release is off, so it is not applied)"}`,
+      "info",
+    );
+    renderWidget();
+  }
+
+  function setHoldSendsFor(ctx: ExtensionCommandContext, on: boolean): void {
+    holdSends = on;
+    persistFlags();
+    ctx.ui.notify(
+      `slice-of-pi: while parked, prompts are ${on ? "held back with a note, nothing is sent to a box somebody else holds" : "allowed through, they queue behind whoever holds that box"}`,
+      "info",
+    );
+    renderWidget();
+  }
+
+  // the subagents row in words, local lets this box run them too, remote keeps them off it
+  function subagentFlagFrom(arg: string, current: boolean): boolean {
+    if (arg === "local" || arg === "local+remote") return true;
+    if (arg === "remote") return false;
+    return nextFlag(arg, current);
+  }
+
+  // every /lease flag takes the same argument shape, on, off, or bare to toggle
+  function nextFlag(arg: string, current: boolean): boolean {
+    if (arg === "on") return true;
+    if (arg === "off") return false;
+    return !current;
+  }
+
+  function setOwnSlotFor(ctx: ExtensionCommandContext, on: boolean): void {
+    ownSlot = on;
+    persistFlags();
+    ctx.ui.notify(
+      `slice-of-pi: ${subagentText()} — ${ownSlot ? "fleet_subagent may fall back to this session's server when nothing remote is free" : "subagents run on other fleet slots only"}`,
+      "info",
+    );
+    renderWidget();
+  }
+
+  async function toggleLeaseFor(ctx: ExtensionCommandContext): Promise<LeaseResult> {
+    const key = ctx.model ? modelKey(ctx.model) : "";
+    // armed on this exact model releases it, otherwise claim the current model
+    return setLeaseFor(ctx, !(leasingEnabled && heldKey === key));
+  }
+
+  // /lease is the single control surface for this session's flags
+  // bare opens pi's own settings list, the same component as /settings, where space or enter toggles and esc closes
+  // an argument applies the change directly, which is the path scripts and tests use
+  // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
+  pi.registerCommand("lease", {
+    description:
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · sends [hold|allow] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · status",
+    handler: async (args, ctx) => {
+      ctxRef = ctx;
+      const raw = args.trim();
+      if (raw) {
+        const [head, ...rest] = raw.split(/\s+/);
+        const tail = rest.join(" ").trim();
+        const lower = tail.toLowerCase();
+        const which = head.toLowerCase();
+
+        if (which === "set_lease") {
+          // covers /lease set_lease, /lease set_lease on or off, and /lease set_lease with a provider/model that claims that model and moves onto it
+          // somebody else holding it is not a refusal, they get pushed out
+          const ref = lower.startsWith("on ") ? tail.slice(3).trim() : tail;
+          if (!tail) await toggleLeaseFor(ctx);
+          else if (lower === "on") await setLeaseFor(ctx, true);
+          else if (lower === "off") await setLeaseFor(ctx, false);
+          else {
+            const target = resolveModelRef(ref, ctx);
+            if (!target) {
+              ctx.ui.notify(`slice-of-pi: no model named "${ref}" in the registry (/rank prints the names)`, "error");
+              return;
+            }
+            await setLeaseFor(ctx, true, target);
+          }
+          return;
+        }
+        if (which === "sends" || which === "hold") {
+          // /lease sends hold | allow, on and off work too
+          const on = lower === "hold" || lower === "on" ? true : lower === "allow" || lower === "off" ? false : holdSends;
+          setHoldSendsFor(ctx, on);
+          return;
+        }
+        if (which === "subagents") {
+          // the row in words, local or remote, and there is no ownslot alias to remember
+          setOwnSlotFor(ctx, subagentFlagFrom(lower, ownSlot));
+          return;
+        }
+        if (which === "autolease") {
+          if (lower === "status") {
+            ctx.ui.notify(
+              `slice-of-pi: auto-release ${autoRelease ? `ON — a lease unused for ${minsOf(leaseIdleMs)} is released, then re-claimed on next use` : "OFF — held until released"} \u00b7 ${
+                heldKey ? `${displayKey(heldKey)}${leaseExpired ? " (currently idle-released)" : ` (claimed, last use ${minsOf(Math.max(0, Date.now() - lastLeaseUseAt))} ago)`}` : "no claim held"
+              }`,
+              "info",
+            );
+          } else if (/^[0-9]+(\.[0-9]+)?$/.test(lower)) {
+            // a bare number sets the interval, which is the thing people actually want
+            setLeaseIdleFor(ctx, Number(lower));
+          } else if (lower && lower !== "on" && lower !== "off") {
+            ctx.ui.notify(`slice-of-pi: /lease autolease takes on | off | 5 | 15 | 30 | 60 — got "${tail}"`, "error");
+            return;
+          } else {
+            setAutoReleaseFor(ctx, nextFlag(lower, autoRelease));
+          }
+          return;
+        }
+        if (which === "queue") {
+          if (!tail) {
+            ctx.ui.notify(`slice-of-pi: ${queueSummary()}`, "info");
+            return;
+          }
+          if (lower === "clear") {
+            queue.length = 0;
+            renderWidget();
+            ctx.ui.notify("slice-of-pi: queue cleared", "info");
+            return;
+          }
+          if (queue.length >= QUEUE_CAP) {
+            ctx.ui.notify(`slice-of-pi: queue holds ${QUEUE_CAP} tasks, /lease queue clear empties it`, "error");
+            return;
+          }
+          const item = { id: ++queueSeq, task: tail, cls: classifyTaskText(tail), cwd: ctx.cwd, addedAt: Date.now(), status: "queued" as const };
+          queue.push(item);
+          renderWidget();
+          void pumpQueue();
+          ctx.ui.notify(`slice-of-pi: queued #${item.id} as ${item.cls}, it starts on its own when a slot is free`, "info");
+          return;
+        }
+        if (which === "dispatch") {
+          if (!tail) {
+            ctx.ui.notify("usage: /lease dispatch <task>", "info");
+            return;
+          }
+          await dispatchSubagent(ctx, tail);
+          return;
+        }
+        if (which === "status") {
+          leaseStatus(ctx);
+          return;
+        }
+        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | sends | subagents | autolease | queue | dispatch | status — got "${head}"`, "error");
+        return;
+      }
+
+      if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+        ctx.ui.notify(
+          "slice-of-pi: the menu needs TUI mode. In scripts use: /lease set_lease [on|off|<provider/model>] · /lease subagents [local|remote] · /lease autolease [on|off|minutes] · /lease dispatch <task> · /lease status",
+          "error",
+        );
+        return;
+      }
+      const key = ctx.model ? displayKey(modelKey(ctx.model)) : "no model";
+      const leaseable = leaseScope(ctx.model).ok;
+      await ctx.ui.custom((tui, theme, _kb, done) => {
+        // a model this session cannot reach on the local network is not claimable, so the row reads dim not available and carries no values at all
+        const leaseItem: SettingItem = leaseable
+          ? { id: "lease", label: `Lease model · ${key}`, currentValue: leasingEnabled ? "enabled" : "disabled", values: ["enabled", "disabled"] }
+          : {
+              id: "lease",
+              label: `Lease model · ${key}`,
+              // muted value, no values to press, and no explanation, the row says not available and that is the whole message
+              // the rule and the reason live in the README and in /rank, not as a paragraph in the menu
+              currentValue: theme.fg("dim", NOT_AVAILABLE),
+              values: [],
+            };
+        const items: SettingItem[] = [leaseItem,
+          {
+            id: "sends",
+            label: "Sends while parked · hold them back",
+            currentValue: holdSends ? "held" : "allowed",
+            values: ["held", "allowed"],
+          },
+          {
+            id: "subagents",
+            label: "Subagents · where they may run",
+            currentValue: ownSlot ? "local+remote" : "remote",
+            values: ["remote", "local+remote"],
+          },
+          { id: "autolease", label: "Auto-release lease · idle box goes back", currentValue: autoRelease ? "on" : "off", values: ["on", "off"] },
+          {
+            id: "idle",
+            label: "Auto-release after · unused",
+            currentValue: `${snapLeaseIdleMin(leaseIdleMs / 60_000)} min`,
+            values: LEASE_IDLE_CHOICES_MIN.map((m) => `${m} min`),
+          },
+        ];
+        const container = new Container();
+        container.addChild(
+          new (class {
+            render(_width: number) {
+              // one line, SettingsList already prints the key hints, and /lease status plus /rank carry the detail when it is wanted
+              return [theme.fg("accent", theme.bold(`${PKG_ID} · ${leaseText()}`)), ""];
+            }
+            invalidate() {}
+          })(),
+        );
+        const settingsList = new SettingsList(
+          items,
+          4,
+          getSettingsListTheme(),
+          async (id: string, newValue: string) => {
+            const on = newValue === "enabled";
+            if (id === "lease") {
+              // unreachable from here, the row has no values, so this cannot fire
+              if (!leaseable) return;
+              const r = await setLeaseFor(ctx, on);
+              if (!r.ok) {
+                // refused because the holder is elsewhere or no model is set, flip the row back
+                const item = items.find((i) => i.id === "lease");
+                if (item) item.currentValue = r.code === "off-network" ? theme.fg("dim", NOT_AVAILABLE) : "disabled";
+              }
+            } else if (id === "sends") {
+              setHoldSendsFor(ctx, newValue === "held");
+            } else if (id === "subagents") {
+              setOwnSlotFor(ctx, newValue === "local+remote");
+            } else if (id === "autolease") {
+              setAutoReleaseFor(ctx, on);
+            } else if (id === "idle") {
+              setLeaseIdleFor(ctx, Number(newValue.replace(/[^0-9.]/g, "")));
+            }
+            tui.requestRender();
+          },
+          () => done(undefined),
+        );
+        container.addChild(settingsList);
+        return {
+          capturesViewportInput: settingsList.capturesViewportInput,
+          render(width: number) {
+            return container.render(width);
+          },
+          invalidate() {
+            container.invalidate();
+          },
+          handleInput(data: string) {
+            settingsList.handleInput?.(data);
+            tui.requestRender();
+          },
+        };
+      });
+      renderWidget();
+    },
+  });
+
+  // one place that reports every flag and the claim, so there is no per-flag status command to remember
+  function leaseStatus(ctx: ExtensionCommandContext): void {
+    const claim = heldKey
+      ? leaseExpired
+        ? `${displayKey(heldKey)} idle-released (free for others until this session uses it again)`
+        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` — also claimed by ${holdersOf(heldKey).map((r) => peerShort(r)).join("; ")}` : ""}`
+      : "nothing claimed";
+    const rank = lastRank
+      ? `ranked ${clockOf(lastRank.at)} (${lastRank.trigger}) — best free ${lastRank.best ? rankLine(lastRank.best) : "none"}`
+      : "not ranked yet";
+    ctx.ui.notify(
+      [
+        `${PKG_ID} v${PKG_VERSION} · announce :${myPort ?? "NOT BOUND"} · ${peers.size} peer session(s) seen`,
+        `${leaseText()}${heldKey ? ` — ${claim}` : ""}`,
+        `auto-release: ${autoRelease ? `on — a lease unused for ${minsOf(leaseIdleMs)} goes back` : "off — held until released"}`,
+        `queue: ${queue.length ? `${queue.filter((q) => q.status === "queued").length} waiting, ${queueActive} running, ${queue.filter((q) => q.status !== "queued").length} finished` : "empty"}`,
+        `${subagentText()} — ${ownSlot ? "this session's server is a valid target" : "fleet_subagent's allow_own_slot cannot open this setting"}`,
+        ...(parked
+          ? [
+              `parked on ${displayKey(parked.key)} — leased by ${parked.short}, nothing of ours runs there, moves itself when a box frees`,
+              `sends while parked: ${holdSends ? "held back with a note, /lease sends allow lets them through" : "allowed through, they queue behind the holder"}`,
+            ]
+          : []),
+        rank,
+      ].join("\n"),
+      "info",
+    );
+  }
+
+  // human-side dispatch uses the same selection logic and child bookkeeping as the fleet_subagent tool
+  // so a /lease dispatch is a real subagent, counted in the widget, attributed to us, and use of a lease on that box
+  async function dispatchSubagent(ctx: ExtensionCommandContext, task: string): Promise<void> {
+    const cls = classifyTaskText(task);
+    const { model, ranked, chosen } = pickIdleSlot(undefined, cls, ownSlot);
+    if (!model) {
+      ctx.ui.notify(["slice-of-pi: no fleet slot is idle and unclaimed:", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n"), "error");
+      return;
+    }
+    subagentCount++;
+    renderWidget();
+    const childSid = `${selfRecord().sessionId}-child-${Date.now().toString(36)}-${subagentCount}`;
+    ctx.ui.notify(`slice-of-pi: subagent starting on ${model.provider}/${model.id} (class ${cls}, score ${chosen?.score ?? "?"})…`, "info");
+    try {
+      const r = await runSubagent(model, task, ctx.cwd, 600_000, undefined, undefined, childSid);
+      pi.sendMessage({
+        customType: "subagent-result",
+        content: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"}]
+
+${r.text}`,
+        display: true,
+      });
+    } catch (e) {
+      ctx.ui.notify(`slice-of-pi: subagent failed: ${(e as Error).message}`, "error");
+    } finally {
+      subagentCount--;
+      childKeys.delete(childSid);
+      renderWidget();
+    }
+  }
+
+  pi.registerCommand("models", {
+    description: "Pick a fleet model — claimed elsewhere is red and cannot be selected. Or name one: /models <provider/model>",
+    handler: async (args, ctx) => {
+      ctxRef = ctx;
+      // the named form selects directly with no picker
+      // a model another session holds is refused with the holder named, and taking it over is /lease set_lease with a name
+      if (args.trim()) {
+        const target = resolveModelRef(args.trim(), ctx);
+        if (!target) {
+          ctx.ui.notify(`slice-of-pi: no model named "${args.trim()}" (/rank prints the names)`, "error");
+          return;
+        }
+        const key = modelKey(target);
+        const other = leasedByOther(key);
+        if (other) {
+          ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)} \u2014 take it with /lease set_lease ${args.trim()}`, "error");
+          return;
+        }
+        if (key === (ctx.model ? modelKey(ctx.model) : "")) {
+          ctx.ui.notify(`${displayKey(key)} is already active`, "info");
+          return;
+        }
+        reverting = true;
+        try {
+          await pi.setModel(target);
+        } finally {
+          reverting = false;
+        }
+        if (leasingEnabled) {
+          heldKey = key;
+          heldProvider = target.provider;
+          heldModelId = target.id;
+          noteLeaseUse();
+          ctx.ui.notify(`slice-of-pi: claim moved to ${displayKey(key)}`, "info");
+        }
+        renderWidget();
+        return;
+      }
+      const scoped = ctx.scopedModels?.length ? (ctx.scopedModels as any[]).map((s) => s.model) : ctx.modelRegistry.getAll();
+      const items: string[] = [];
+      const picked: any[] = [];
+      const theme = ctx.ui.theme as any;
+      const cur = ctx.model ? modelKey(ctx.model) : "";
+      // LAN and tailnet twins of one server collapse to a single entry, the representative address we poll successfully, LAN first
+      // cloud providers are never deduped, only our own boxes
+      const reps = new Set(dedupeFleet(scoped.filter((m: any) => isFleetHost(m.baseUrl))));
+      for (const m of scoped) {
+        const fleet = isFleetHost(m.baseUrl);
+        if (fleet && !reps.has(m)) continue; // twin folded into the representative
+        const key = modelKey(m);
+        const other = leasedByOther(key);
+        const slot = slots.get(identityOf(m.provider));
+        let via = "";
+        if (fleet) {
+          try {
+            via = `  ·via ${hostKind(new URL(m.baseUrl ?? "").hostname)}`;
+          } catch {
+            /* keep */
+          }
+          // two things a human needs to choose well and models.json cannot say, how much room the box really has, and whether it is reachable only over the VPN
+          if (slot?.nCtx) via += `  ·${ctxLabel(slot.nCtx)}`;
+          if (slot?.kind === "tailnet") via += `  \u00b7VPN only`;
+        }
+        const label = `${m.name || m.id}  ${m.provider}/${m.id}${via}`;
+        let suffix = "";
+        if (key === cur) suffix = theme.fg("accent", " ← current");
+        if (other) {
+          items.push(theme.fg("error", `${label} — claimed by ${peerShort(other)}${suffix}`));
+        } else if (leasingEnabled && heldKey === key) {
+          items.push(theme.fg("success", `⚑ ${label} — claimed by you`));
+        } else if (slot?.state === "busy") {
+          items.push(`${label}  ${theme.fg("warning", `busy ${slot.busy}/${slot.slots}`)}${suffix}`);
+        } else if (slot?.state === "idle") {
+          items.push(`${label}  ${theme.fg("success", "idle")}${suffix}`);
+        } else {
+          items.push(`${label}${slot && slot.state !== "external" ? `  ${theme.fg("dim", slot.state)}` : ""}${suffix}`);
+        }
+        picked.push(m);
+      }
+      const choice = await ctx.ui.select("Models (red rows are claimed by another session, ⚑ marks yours)", items);
+      if (choice === undefined) return;
+      const m = picked[items.indexOf(choice)];
+      if (!m) return;
+      const key = modelKey(m);
+      const other = leasedByOther(key);
+      if (other) {
+        ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)}`, "error");
+        return;
+      }
+      // twins share one lease key, so if we claim this box by either address, picking the representative keeps our canonical heldKey untouched
+      if (key === cur) {
+        ctx.ui.notify(`${displayKey(key)} is already active`, "info");
+        return;
+      }
+      reverting = true;
+      try {
+        await pi.setModel(m);
+      } finally {
+        reverting = false;
+      }
+      if (leasingEnabled) {
+        const moved = moveClaimWithSession(m);
+        if (moved.moved) ctx.ui.notify(`slice-of-pi: claim moved to ${displayKey(key)}`, "info");
+        else if (moved.dropped) ctx.ui.notify(`slice-of-pi: lease released, ${displayKey(key)} is not claimable from here`, "info");
+      }
+      renderWidget();
+    },
+  });
+
+  // /rank is the fleet view, one row per physical server, who claims what, and the candidates scored for the task
+  // ranking also happens on its own at session start and whenever a server comes back online
+  pi.registerCommand("rank", {
+    description: "Fleet view + ranking: servers, slot state, claims, and candidates scored for the task. Usage: /rank [task text] [reasoning|code|research|writing|light]",
+    handler: async (args, ctx) => {
+      ctxRef = ctx;
+      let text = args.trim();
+      let cls: TaskClass | undefined;
+      const m = text.match(/\b(reasoning|code|research|writing|light)\b\s*$/i);
+      if (m) {
+        cls = m[1].toLowerCase() as TaskClass;
+        text = text.slice(0, m.index).trim();
+      }
+      const klass = cls ?? classifyTaskText(text || "general task");
+      await tick();
+      const lines: string[] = [
+        `fleet view (announce :${myPort ?? "none"}, ${discovered.length} host(s) discovered, ${slots.size} server(s) from live fingerprints)`,
+      ];
+      for (const [id, st] of [...slots.entries()].sort((x, y) => x[1].provider.localeCompare(y[1].provider))) {
+        const cell = st.busy !== null && st.slots !== null ? `${st.busy}/${st.slots}` : "-";
+        const speed = st.prefillTps ? `${Math.round(st.prefillTps)} tok/s` : "";
+        // every models.json address that the live fingerprint says is this server
+        const addrs = [...idByProvider.entries()]
+          .filter(([, sid]) => sid === id)
+          .map(([prov]) => {
+            const mm = ctxRef?.modelRegistry.getAll().find((x) => x.provider === prov);
+            return `${prov}·${hostKind(safeHost(mm?.baseUrl))}`;
+          })
+          .sort();
+        const cap = ctxLabel(st.nCtx);
+        lines.push(
+          `  ${st.provider.padEnd(22)} ${st.state.padEnd(11)} ${String(cell).padEnd(6)} ${cap.padEnd(9)} ${speed.padEnd(11)} ${st.error || st.url}`,
+        );
+        if (st.kind && st.kind !== "loopback" && st.kind !== "lan") {
+          lines.push(`  ${"".padEnd(22)} ${st.kind} only \u2014 not leasable`);
+        }
+        if (addrs.length > 1) lines.push(`  ${"".padEnd(22)} addresses folded into one slot: ${addrs.join(" + ")}`);
+      }
+      const claims = [...peers.values()].filter((r) => claimOf(r));
+      lines.push(claims.length ? `claims (${claims.length}):` : "claims: none");
+      for (const r of claims) lines.push(`  ${displayClaim(r)}  ←  ${peerWho(r)}`);
+      if (leasingEnabled && heldKey) lines.push(leaseExpired ? `  you idle-released ${displayKey(heldKey)} (free until you use it again)` : `  you claim ${displayKey(heldKey)}`);
+      lines.push("");
+      lines.push(`ranking${text ? ` for "${text}"` : ""} \u2192 task class "${klass}":`);
+      lines.push(...rankSection(klass, 12, ownSlot));
+      // where this conversation would land if it had to move, by eviction or a manual /models move, ranked by fit of capacity, sameness and quality
+      // availability is the gate, so an idle weaker box outranks a busy perfect one
+      const fitRanked = rankForFit(buildCandidates(false), "code");
+      const fitUsable = fitRanked.filter((r) => !r.exclude);
+      lines.push("best fit for THIS conversation to live on (fit = capacity + sameness + quality; idle before busy):");
+      lines.push(
+        ...fitRanked.slice(0, 8).map((r) => `  ${r.exclude ? " -" : `#${fitUsable.indexOf(r) + 1}`} ${rankLine(r)}`),
+      );
+      lastRank = { at: Date.now(), trigger: text ? `"/rank ${text}"` : "/rank", klass, best: rankCandidates(buildCandidates(ownSlot), klass)[0] };
+      ctx.ui.notify(lines.join("\n"), "info");
+    },
+  });
+
+  // DELEGATION DOCTRINE IN THE PROMPT
+  // pi exposes systemPromptOptions as mutable prompt sections on before_agent_start, and sections are
+  // replaced independently, so this rides every turn without touching the transcript or the user's prompt
+  pi.on("before_agent_start", async (event: any, ctx) => {
+    ctxRef = ctx;
+    const opts = event?.systemPromptOptions;
+    // a forced prompt belongs to whoever set it, and sections are not what it is made of
+    if (!opts || typeof opts !== "object" || opts.forceSystemPrompt) return;
+    try {
+      const block = doctrineText();
+      if (!block) return;
+      if (opts.sections && typeof opts.sections === "object") opts.sections.fleet = block;
+      // the rule also sits with the tool rules, where a model looks when it is deciding what to call
+      if (opts.toolGuidelines && typeof opts.toolGuidelines === "object") {
+        opts.toolGuidelines.fleet_subagent = ["Default to fleet_subagent for self-contained work while the fleet has an idle slot, and dispatch independent steps together in one turn rather than doing them locally."];
+      }
+    } catch {
+      /* prompt shaping is advisory, it must never break a turn */
+    }
+  });
+
+  // LIFECYCLE
+
+  pi.on("session_start", async (_event, ctx) => {
+    ctxRef = ctx;
+    try {
+      for (const e of ctx.sessionManager.getEntries() as any[]) {
+        if (e?.type === "custom" && isEntryType(e?.customType, "lease")) {
+          leasingEnabled = e?.data?.enabled === true;
+          ownSlot = e?.data?.ownSlot === true;
+          // sessions written before auto-release existed default to on
+          autoRelease = e?.data?.autoRelease !== false;
+          holdSends = e?.data?.holdSends !== false;
+          // an env override is tuning or test intent and outranks the persisted choice
+          leaseIdleMs = envOf("LEASE_IDLE_MS")
+            ? Number(envOf("LEASE_IDLE_MS"))
+            : snapLeaseIdleMin(e?.data?.leaseIdleMin ?? cfg.leaseIdleMs / 60_000) * 60_000;
+        }
+      }
+    } catch {
+      /* best effort */
+    }
+    // armed optimistically on resume, enforceClaimScope drops it a tick later if this
+    // model turns out not to be claimable, which gives identity and slots time to settle
+    if (leasingEnabled && ctx.model) {
+      heldKey = modelKey(ctx.model);
+      heldProvider = ctx.model.provider;
+      heldModelId = ctx.model.id;
+    }
+    await startServer();
+    // turn one is served with polled state rather than an empty map, but a fleet that is down must not make session start crawl
+    const grace = new Promise((r) => { const t = setTimeout(r, 1500); t.unref?.(); });
+    await Promise.race([startLoop(), grace]);
+    if (leasingEnabled && heldKey) ctx.ui.notify(`slice-of-pi: re-claiming ${displayKey(heldKey)} for this resumed session`, "info");
+    pendingStartScopeCheck = true;
+    renderWidget();
+    await refreshRank("session start");
+  });
+
+  // our own generation in flight is the only honest evidence that a busy slot on our server is our own work
+  // agent_settled rather than agent_end closes the run, so retries and queued follow-ups stay covered
+  // ACTIVE_MAX_MS bounds it in case a settle is ever missed
+  pi.on("agent_start", async () => {
+    agentActive = true;
+    agentActiveSince = Date.now();
+    // a turn on the claimed box is use of it, and it is also what re-claims an idle-released lease since the poll sees the fresh stamp
+    if (usingHeldKey()) noteLeaseUse();
+  });
+  pi.on("agent_settled", async () => {
+    agentActive = false;
+    agentActiveSince = 0;
+    if (usingHeldKey()) noteLeaseUse();
+    if (pendingEvict) {
+      const wanted = pendingEvict;
+      pendingEvict = undefined;
+      const ctx = ctxRef;
+      // the claim may have been released, or the user may have moved already
+      const holder = ctx?.model && modelKey(ctx.model) === wanted.key ? leasedByOther(wanted.key) : undefined;
+      if (holder) evictOrPark(wanted.key, holder);
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+    leasingEnabled = false;
+    heldKey = undefined;
+    heldProvider = undefined;
+    heldModelId = undefined;
+    agentActive = false;
+    leaseExpired = false;
+    childKeys.clear();
+    // peers poll /lease over keep-alive connections, so close alone waits for those sockets to idle out and holds the port
+    // dropping them makes this session's claim disappear at once and frees the port for the next session here
+    // children are not killed, since SIGKILL mid-request corrupts KV cache state on a shared box
+    const srv = server;
+    server = undefined;
+    if (srv) {
+      try {
+        srv.closeAllConnections?.();
+      } catch {
+        /* nothing to drop */
+      }
+      srv.close();
+    }
+  });
+
+  // A parked session does not queue its prompts behind the holder, it holds them back and says
+  // why at the moment the human would otherwise wonder. Slash commands still pass, including the
+  // built-in ones, so /models, /rank, /lease and /compact all work while parked, and extension
+  // injected messages pass since those are ours to route.
+  pi.on("input", async (event: any, ctx) => {
+    if (!parked || !holdSends) return { action: "continue" };
+    const text = String(event?.text ?? "");
+    if (event?.source === "extension") return { action: "continue" };
+    if (!text.trim() && !event?.images?.length) return { action: "continue" };
+    if (text.startsWith("/")) return { action: "continue" };
+    ctx.ui.notify(
+      `slice-of-pi: prompt held back \u2014 ${parked.host} holds ${displayKey(parked.key)} and this session has no box of its own, so nothing was sent. /models picks a box, /rank shows who holds what, /lease sends allow lets one through`,
+      "warning",
+    );
+    return { action: "handled" };
+  });
+
+  pi.on("model_select", async (event, ctx) => {
+    ctxRef = ctx;
+    const key = modelKey(event.model);
+    if (leasedByOther(key)) {
+      await bounce(event.model, (event as any).previousModel);
+      return;
+    }
+    // our own moves carry the lease with them, see moveClaimWithSession
+    if (leasingEnabled && !reverting) {
+      const moved = moveClaimWithSession(event.model);
+      if (moved.moved) ctx.ui.notify(`slice-of-pi: claim moved to ${displayKey(key)}`, "info");
+      else if (moved.dropped) ctx.ui.notify(`slice-of-pi: lease released, ${displayKey(key)} is not claimable from here`, "info");
+    }
+    // moving back onto a key we idle-released is a deliberate return, so stamp the use and take it back instead of waiting for the poll
+    if (leasingEnabled && heldKey === key && leaseExpired && !reverting) {
+      noteLeaseUse();
+      reclaimLease();
+    }
+  });
+}

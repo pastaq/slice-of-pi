@@ -1,0 +1,42 @@
+{
+  "name": "pi-slice-of-pi",
+  "version": "0.1.0",
+  "description": "Tailscale fleet control for pi: exclusive model leases, live slot tracking, and subagents on idle cluster slots.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "tailscale",
+    "llama.cpp",
+    "fleet",
+    "subagent"
+  ],
+  "scripts": {
+    "test": "node test/run.mjs && node tools/leakcheck.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "pi": {
+    "extensions": [
+      "./extension/index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "files": [
+    "extension/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pastaq/slice-of-pi.git"
+  },
+  "homepage": "https://github.com/pastaq/slice-of-pi#readme",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}

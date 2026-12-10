@@ -1,0 +1,21 @@
+# Changelog
+
+Pi shows these entries under **Extension Updates** on the launch after a package update. CI generates each
+entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
+empty groups omitted. Headings match the `version` field in `package.json`.
+
+## [0.1.0] - 2026-12-09
+
+### Features
+
+- exclusive model leases announced peer to peer
+- idle and busy slot tracking across the tailnet
+- `fleet_subagent`, `fleet_batch` and `fleet_status` for work on idle slots
+- `/lease`, `/models` and `/rank`, plus the fleet status line
+- auto-release of an unused lease, default 30 minutes
+- eviction to the best fitting idle box, and parking when the fleet is full
+- fleet de-duplication from live `/props` fingerprints
+
+### Chores
+
+- privacy gate that fails the build on any real machine data

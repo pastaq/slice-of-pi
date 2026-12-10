@@ -1,0 +1,10 @@
+node_modules
+
+# review and tooling artifacts, never part of a release
+*.patch
+*.orig
+*.rej
+# private terms for the privacy gate, never published, it names the fleet
+local-terms.json
+# Working notes, they stay out of the published tree
+PLAN.md

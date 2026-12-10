@@ -1,0 +1,601 @@
+// pure ranking logic for slice-of-pi, no pi runtime here, so it unit-tests directly in test/score.test.mjs
+// rank idle fleet candidates on two axes, perf and locality
+// perf is how good this model is for the task class, quant quality, parameter size, and measured tokens per second
+// locality is same box over LAN over tailnet, penalized by live RTT measured while polling /slots
+
+export type TaskClass = "reasoning" | "code" | "research" | "writing" | "light";
+
+export const TASK_CLASSES: TaskClass[] = ["reasoning", "code", "research", "writing", "light"];
+
+// quality of the quant, 0..10, checked in order, first match wins
+const QUALITY_BY_QUANT: Array<[RegExp, number]> = [
+  [/fp16|bf16|f16|q8_0|q8_k|gguf[-_]?f16|(?:^|[-_.])q8(?![0-9k])/, 9.5],
+  [/iq6|(?:^|[-_.])q6/, 8.5],
+  [/iq5|(?:^|[-_.])q5/, 7.5],
+  [/iq4_k|iq4_xs|iq4|(?:^|[-_.])q4/, 6.5],
+  [/iq3_ks|iq3xxs|iq3_xxl|iq3_xs|iq3_s|iq3|(?:^|[-_.])q3/, 4.5],
+  // ternary quants such as TQ2_0 are the weakest family llama.cpp ships, and are what tq2 in a path means
+  // it must not read as mid quality just because the string does not contain iq2
+  [/tq2|(?:^|[-_.])tq1|tq1_5|tq1_0/, 1.8],
+  [/iq2_??s|iq2_x|iq2|(?:^|[-_.])q2/, 3.0],
+  [/iq1|(?:^|[-_.])q1/, 1.5],
+];
+
+export interface ModelProfile {
+  quality: number; // 0..10, quant and size proxy
+  speedEst: number; // 0..10, bigger is slower
+  sizeB: number | null; // total params if parsed, 80 for an 80b
+  activeB: number | null; // MoE active params if parsed, 3 for an a3b
+}
+
+// quant quality from any string naming a quantization, a GGUF path, model_ftype from /props, or the id and name
+// undefined when the string carries no quant token, so callers fall through to a better source instead of guessing
+export function quantQuality(text: string | null | undefined): number | undefined {
+  if (!text) return undefined;
+  const s = String(text).toLowerCase();
+  for (const [re, q] of QUALITY_BY_QUANT) if (re.test(s)) return q;
+  return undefined;
+}
+
+// a string like IQ2_S - 2.5 bpw gives 2.5
+// bits per weight is the one number in /props saying how lossy the running weights are
+export function bpwOf(text: string | null | undefined): number | null {
+  if (!text) return null;
+  const m = String(text).toLowerCase().match(/([0-9]+(?:\.[0-9]+)?)\s*bpw/);
+  return m ? Number(m[1]) : null;
+}
+
+export function bpwQuality(bpw: number): number {
+  // about 8 bpw is near lossless, 4 is the usual good trade-off, 2 is visibly worse
+  return clamp(1.2 + 2.15 * Math.log2(Math.max(bpw, 0.5) / 0.9), 0, 10);
+}
+
+// FIT, capacity and sameness, for choosing where a live conversation continues
+// capacity is the window the server really runs, from n_ctx in /props, and more room means fewer compactions
+// capacity is a preference and not a gate, since compaction already guarantees the conversation fits wherever we land
+// sameness is how close the target is to the model this conversation was built on, same file ideal, same quant and family nearly as good
+// a different family changes voice and ability mid-conversation, which is the real cost of a migration
+// perf is weight quality plus measured or estimated throughput, locality is LAN over tailnet weighted down
+// availability is not part of the score, idle-before-busy is a hard ordering rule with excluded candidates last
+// a worse-fit idle box beats a perfect-fit busy one, since busy means waiting while a slightly worse model works now
+
+export function capacityScore(nCtx: number | null | undefined): number {
+  if (!nCtx || nCtx <= 0) return 5; // unknown → neutral, neither helps nor hurts
+  // 4k about 2.4, 8k about 3.5, 32k about 5.8, 131k about 8.1, 262k about 9.2
+  return clamp(Math.log2(nCtx / 1024) * 1.15, 0, 10);
+}
+
+const PATH_STOP = new Set(["models", "model", "model_path", "gguf", "nix", "store", "the", "and", "with", "shard"]);
+
+// tokens that identify which model this is, from the file being served plus the id and name in models.json
+// shard indices and hash directories are stripped
+export function familyTokens(e: ServerEvidence | null | undefined): string[] {
+  if (!e) return [];
+  const file = String(e.modelPath ?? "").split("/").pop() ?? "";
+  const text = `${file} ${e.idOrName ?? ""}`.toLowerCase().replace(/\b0*\d{1,6}\b/g, " ");
+  return [
+    ...new Set(
+      text
+        .split(/[^a-z]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 2 && !PATH_STOP.has(t)),
+    ),
+  ];
+}
+
+// the file identity, basename without the shard index
+function fileKey(e: ServerEvidence | null | undefined): string {
+  if (!e?.modelPath) return "";
+  return String(e.modelPath)
+    .split("/")
+    .pop()!
+    .toLowerCase()
+    .replace(/-\d{5}-of-\d{5}/, "")
+    .replace(/\.gguf$/, "");
+}
+
+// 0..10, how much of the same model two servers serve
+export function samenessScore(a: ServerEvidence | null | undefined, b: ServerEvidence | null | undefined): number {
+  if (!a || !b) return 5;
+  const ka = fileKey(a);
+  const kb = fileKey(b);
+  if (!ka && !kb) {
+    // neither side reports a path, so judge by the names we do have
+    const ta = familyTokens(a);
+    const tb = familyTokens(b);
+    if (!ta.length || !tb.length) return 5;
+    return tokenSameness(ta, tb);
+  }
+  if (ka && kb && ka === kb) return 10;
+  const qa = quantQuality(a.modelPath) ?? quantQuality(a.ftype) ?? quantQuality(a.idOrName);
+  const qb = quantQuality(b.modelPath) ?? quantQuality(b.ftype) ?? quantQuality(b.idOrName);
+  const sameQuant = qa !== undefined && qb !== undefined && qa === qb;
+  const fam = tokenSameness(familyTokens(a), familyTokens(b));
+  // a different file, so how much would this conversation's behaviour change
+  // family match first, then how far apart the quants are
+  // a re-quant of the same model is close, a ternary fork of it is not, a different model is a coin flip on voice and ability
+  if (fam >= 8) {
+    if (sameQuant) return 9; // two machines serving equivalent weights
+    if (qa === undefined || qb === undefined) return 7; // family match, quant unknown
+    return clamp(9 - Math.abs(qa - qb) * 0.9, 3, 9);
+  }
+  if (fam >= 4) return sameQuant ? 5 : 3.5; // related, different build/fork
+  return sameQuant ? 2.5 : 1; // different model
+}
+
+function tokenSameness(ta: string[], tb: string[]): number {
+  const setB = new Set(tb);
+  const hits = ta.filter((t) => setB.has(t)).length;
+  const union = new Set([...ta, ...tb]).size;
+  if (!union) return 5;
+  return clamp(((hits / union) * 2) * 10, 0, 10);
+}
+
+export interface ServerEvidence {
+  idOrName?: string; // "<id> <name>" from models.json
+  modelPath?: string | null; // /props model_path, the file actually being served
+  ftype?: string | null; // /props model_ftype, like IQ2_S - 2.5 bpw
+  nCtx?: number | null; // /props default_generation_settings.n_ctx
+  totalSlots?: number | null;
+}
+
+// quant evidence order, the file being served, then the file type /props calls it, then the id and name in models.json
+// the path wins because llama.cpp model_ftype is unreliable on multi-shard GGUFs
+// it has been seen reporting IQ2_S for a file whose path says IQ3KS
+export function profileFromServer(e: ServerEvidence): ModelProfile {
+  const base = parseModelProfile(e.idOrName ?? "");
+  const bpw = bpwOf(e.ftype);
+  const bpwQ = bpw === null ? undefined : bpwQuality(bpw);
+  const qPath = quantQuality(e.modelPath);
+  const qType = quantQuality(e.ftype);
+  let quality = qPath ?? qType ?? bpwQ ?? base.quality;
+  // a numeric bpw from /props with no quant name beats a quality guessed from the model name
+  // average them rather than discard the guess, so a name-only hint still pulls the estimate toward the family
+  if (qPath === undefined && qType === undefined && bpwQ !== undefined) quality = clamp((bpwQ + quality) / 2, 0, 10);
+  return { ...base, quality: clamp(quality, 0, 10) };
+}
+
+export function parseModelProfile(idOrName: string): ModelProfile {
+  const s = idOrName.toLowerCase();
+  let quality = 5; // unknown quant, assume mid
+  for (const [re, q] of QUALITY_BY_QUANT) {
+    if (re.test(s)) {
+      quality = q;
+      break;
+    }
+  }
+  const sizeM = s.match(/(\d+(?:\.\d+)?)b/); // 8b / 80b / 2.5b
+  const activeM = s.match(/a(\d+(?:\.\d+)?)b/); // a3b, MoE active params
+  const sizeB = sizeM ? Number(sizeM[1]) : null;
+  const activeB = activeM ? Number(activeM[1]) : null;
+  const effective = activeB ?? sizeB;
+  if (effective) {
+    // bump quality for bigger models on a log scale, capped so the quant still dominates
+    quality = Math.min(10, quality + Math.max(0, Math.log2(effective / 3)) * 1.2);
+  }
+  // speed estimate from a log-scaled inverse of effective params, unknown gives 5
+  const speedEst = effective ? clamp(9 - Math.log2(effective / 1) * 1.1, 0, 10) : 5;
+  return { quality: clamp(quality, 0, 10), speedEst, sizeB, activeB };
+}
+
+export function tpsToScore(tps: number): number {
+  // decode tokens per second on a log scale, 2 gives 0, about 4 gives 5, about 16 gives 10, clamped
+  return clamp(2 + 3 * Math.log2(Math.max(tps, 0.1) / 2), 0, 10);
+}
+
+export function prefillToScore(tps: number): number {
+  // prefill tokens per second is what pi pays on every tool-heavy turn, 50 gives about 2, 200 about 8, 400 plus gives 10
+  // llama.cpp builds without /metrics still expose prefill progress through n_prompt_tokens_processed in /slots
+  return clamp(2 + 3 * Math.log2(Math.max(tps, 1) / 50), 0, 10);
+}
+
+// perf blend per task class, what should this model be good at
+const PERF_WEIGHTS: Record<TaskClass, { quality: number; speed: number; size: number }> = {
+  reasoning: { quality: 0.75, speed: 0.1, size: 0.15 },
+  code: { quality: 0.6, speed: 0.2, size: 0.2 },
+  research: { quality: 0.25, speed: 0.65, size: 0.1 },
+  writing: { quality: 0.6, speed: 0.3, size: 0.1 },
+  light: { quality: 0.15, speed: 0.8, size: 0.05 },
+};
+
+// how much locality matters per task class, the rest goes to perf
+const LOCALITY_WEIGHT: Record<TaskClass, number> = {
+  reasoning: 0.25,
+  code: 0.35,
+  research: 0.35,
+  writing: 0.4,
+  light: 0.5,
+};
+
+export type HostKind = "loopback" | "lan" | "tailnet" | "remote";
+
+// preference order, same box over LAN over tailnet over remote
+// used to pick which address variant of one server represents its group
+export const KIND_RANK: Record<HostKind, number> = { loopback: 0, lan: 1, tailnet: 2, remote: 3 };
+
+// SERVER IDENTITY, derived from the live servers and never from provider naming
+// models.json lists one llama.cpp server under several addresses, a LAN entry and a tailnet entry
+// GET /props fingerprints the GGUF path, slot count, context size, quant and vocab tokens a server actually runs
+// two addresses reporting one fingerprint are the same process listening on two interfaces
+// the tailscale hostname per 100.x address is the contradiction guard, two hostnames are two machines even on byte-identical models
+// identical host and port is trivially the same server
+// groupProviders folds these signals with union-find
+// an entry with an unknown fingerprint stays its own identity, fail-open, a duplicate beats merging two real machines
+
+export interface ServerPropsFingerprint {
+  model_path?: string;
+  model_alias?: string;
+  model_ftype?: string;
+  total_slots?: number;
+  bos_token?: string;
+  eos_token?: string;
+  default_generation_settings?: { n_ctx?: number };
+}
+
+// stable content signature from /props
+// volatile fields such as is_sleeping and generation params are excluded, so a sleeping server keeps its identity
+export function fingerprintProps(props: ServerPropsFingerprint | null | undefined): string | null {
+  if (!props || typeof props.model_path !== "string" || !props.model_path) return null;
+  const nctx = props.default_generation_settings?.n_ctx ?? "";
+  return [
+    props.model_path,
+    props.total_slots ?? "",
+    nctx,
+    props.model_ftype ?? "",
+    props.bos_token ?? "",
+    props.eos_token ?? "",
+  ].join("\u0000");
+}
+
+export interface ServerIdentityInput {
+  provider: string;
+  kind: HostKind;
+  fp?: string | null; // live /props fingerprint, null or undefined means unknown
+  tsHost?: string | null; // tailscale hostname for this entry's 100.x address
+  hostPort?: string; // normalized baseUrl host and port
+}
+
+// fold entries into one identity per physical server, returning provider to canonical provider
+// canonical is the most local address, ties by shorter then alphabetical name, so what gets shown is the LAN entry
+export function groupProviders(entries: ServerIdentityInput[]): Map<string, string> {
+  const parent = new Map<string, string>();
+  for (const e of entries) if (!parent.has(e.provider)) parent.set(e.provider, e.provider);
+  const find = (x: string): string => {
+    let root = x;
+    while ((parent.get(root) ?? root) !== root) root = parent.get(root)!;
+    let c = x; // path compression
+    while ((parent.get(c) ?? c) !== root) {
+      const next = parent.get(c)!;
+      parent.set(c, root);
+      c = next;
+    }
+    return root;
+  };
+  const union = (a: string, b: string) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+
+  const byFp = new Map<string, ServerIdentityInput[]>();
+  const byHostPort = new Map<string, ServerIdentityInput[]>();
+  for (const e of entries) {
+    if (e.hostPort) push(byHostPort, e.hostPort, e);
+    if (e.fp) push(byFp, e.fp, e);
+  }
+
+  // same url means same server, unconditional
+  for (const group of byHostPort.values()) for (let i = 1; i < group.length; i++) union(group[0].provider, group[i].provider);
+
+  // same running model and config means same process
+  // unless tailscale says the two addresses belong to different machines
+  const hostOf = new Map(entries.map((e) => [e.provider, e.tsHost ?? null]));
+  for (const group of byFp.values()) {
+    for (let i = 0; i < group.length; i++) {
+      for (let j = i + 1; j < group.length; j++) {
+        const a = group[i];
+        const b = group[j];
+        const ha = hostOf.get(a.provider);
+        const hb = hostOf.get(b.provider);
+        if (ha && hb && ha !== hb) continue; // distinct machines, do not merge
+        union(a.provider, b.provider);
+      }
+    }
+  }
+
+  // there is deliberately no union by tailscale hostname
+  // two llama.cpp processes on one box are two distinct 1-slot servers with distinct leases, a shared hostname proves same machine and not same server
+  // the hostname only ever blocks a fingerprint merge
+
+  const out = new Map<string, string>();
+  const better = (a: ServerIdentityInput, b: ServerIdentityInput): boolean => {
+    const k = KIND_RANK[a.kind] - KIND_RANK[b.kind];
+    if (k) return k < 0;
+    const l = a.provider.length - b.provider.length;
+    return l ? l < 0 : a.provider < b.provider;
+  };
+  for (const e of entries) {
+    const root = find(e.provider);
+    // representative, the cheapest address inside this root's member set
+    const members = entries.filter((m) => find(m.provider) === root);
+    let best = members[0];
+    for (const m of members) if (better(m, best)) best = m;
+    out.set(e.provider, best.provider);
+  }
+  return out;
+}
+
+function push<K, V>(m: Map<K, V[]>, k: K, v: V): void {
+  const list = m.get(k) ?? [];
+  list.push(v);
+  m.set(k, list);
+}
+
+// pure lookup, canonical name for a provider given a live grouping map
+// unknown providers are their own identity, fail-open with no speculative merge
+export function canonicalOf(provider: string, group: Map<string, string>): string {
+  return group.get(provider) ?? provider;
+}
+
+// fold the provider part of a provider/model lease key through the live map
+export function canonicalKeyOf(key: string, group: Map<string, string>): string {
+  if (!key) return key;
+  const i = key.indexOf("/");
+  return i < 0 ? canonicalOf(key, group) : `${canonicalOf(key.slice(0, i), group)}/${key.slice(i + 1)}`;
+}
+
+// representativeness of one model entry inside its canonical group, lower is better
+// the variant we poll successfully wins, else the most local address
+export function variantScore(m: { provider: string; baseUrl?: string }, via?: string): number {
+  let k = KIND_RANK.remote;
+  try {
+    k = KIND_RANK[hostKind(new URL(m.baseUrl ?? "").hostname)];
+  } catch {
+    /* keep remote */
+  }
+  return (via && m.provider === via ? -10 : 0) + k;
+}
+
+// collapse LAN and tailnet twins to one entry per canonical server and model id
+// viaByCanon maps a canonical name to the variant provider currently answering polls
+export function dedupeFleet<T extends { provider: string; id: string; baseUrl?: string }>(
+  models: T[],
+  idOf: (provider: string) => string, // LIVE server identity for a provider
+  viaByServer?: Map<string, string | undefined>, // identity -> address that answers polling
+): T[] {
+  const byKey = new Map<string, T>();
+  for (const m of models) {
+    const key = `${idOf(m.provider)}/${m.id}`;
+    const via = viaByServer?.get(idOf(m.provider));
+    const cur = byKey.get(key);
+    if (!cur || variantScore(m, via) < variantScore(cur, via)) byKey.set(key, m);
+  }
+  return [...byKey.values()];
+}
+
+export function hostKind(hostname: string): HostKind {
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") return "loopback";
+  if (/^192\.168\./.test(hostname)) return "lan";
+  if (/^100\./.test(hostname)) return "tailnet";
+  return "remote";
+}
+
+const LOCALITY_BASE: Record<HostKind, number> = { loopback: 100, lan: 92, tailnet: 70, remote: 40 };
+
+export function localityScore(kind: HostKind, rttMs?: number): number {
+  const penalty = rttMs === undefined || rttMs <= 0 ? 0 : Math.min(LOCALITY_BASE[kind] * 0.5, rttMs / 3);
+  return Math.max(0, LOCALITY_BASE[kind] - penalty);
+}
+
+export function perfScore(p: ModelProfile, measuredTps: number | null, taskClass: TaskClass, measuredPrefillTps?: number | null): number {
+  const w = PERF_WEIGHTS[taskClass];
+  // measured decode beats measured prefill beats the size-based estimate
+  // prefill tok/s is the throughput pi actually pays on tool-heavy turns
+  const speed = measuredTps && measuredTps > 0.5
+    ? tpsToScore(measuredTps)
+    : measuredPrefillTps && measuredPrefillTps > 10
+      ? prefillToScore(measuredPrefillTps)
+      : p.speedEst;
+  const size = p.sizeB === null ? 5 : clamp(Math.log2(p.sizeB / 1) * 1.4, 0, 10); // capacity proxy
+  return clamp(w.quality * p.quality + w.speed * speed + w.size * size, 0, 10);
+}
+
+export interface Candidate {
+  key: string; // canonical server identity and model id, machine readable
+  label?: string; // human-readable name/model for display
+  provider: string;
+  modelProfile: ModelProfile;
+  kind: HostKind;
+  rttMs?: number;
+  measuredTps?: number | null; // decode tok/s from /metrics deltas when available
+  measuredPrefillTps?: number | null; // prefill tok/s from /slots progress deltas
+  own?: boolean; // this is the server this conversation is talking on, the own-slot path
+  nCtx?: number | null; // context window this server is running per /props
+  same?: number; // 0..10, how close to this conversation's model it serves
+  exclude?: string; // why it was ruled out, busy, claimed or unreachable
+}
+
+export interface RankedCandidate extends Candidate {
+  perf: number;
+  locality: number;
+  capacity?: number; // 0..10 context-room proxy
+  fit?: number; // 0..10, capacity plus sameness plus perf, for migration choices
+  score: number; // 0..100
+}
+
+// fit weights for landing a live conversation on another box
+export const FIT_WEIGHTS = { quality: 0.3, sameness: 0.25, capacity: 0.27, speed: 0.1, locality: 0.08 };
+
+export function fitScore(
+  p: ModelProfile,
+  nCtx: number | null | undefined,
+  same: number | undefined,
+  measuredTps: number | null,
+  taskClass: TaskClass,
+  measuredPrefillTps?: number | null,
+  kind: HostKind = "tailnet",
+  rttMs?: number,
+): { fit: number; capacity: number } {
+  const cap = capacityScore(nCtx);
+  const speed =
+    measuredTps && measuredTps > 0.5
+      ? tpsToScore(measuredTps)
+      : measuredPrefillTps && measuredPrefillTps > 10
+        ? prefillToScore(measuredPrefillTps)
+        : p.speedEst;
+  const sam = same === undefined ? 5 : clamp(same, 0, 10);
+  const loc = localityScore(kind, rttMs) / 10; // 0..100 mapped onto 0..10, the same scale as everything else
+  const w = FIT_WEIGHTS;
+  const fit = clamp(w.quality * p.quality + w.sameness * sam + w.capacity * cap + w.speed * speed + w.locality * loc, 0, 10);
+  return { fit, capacity: cap };
+}
+
+// is a peer announcement this session talking to itself
+// a session announces itself on loopback and on its own tailnet IP, so one session id shows up more than once
+// those records must never be read as another holder of our own key
+// hostname and pid must both match for the weaker test, since pids repeat across machines and pid alone would ignore a real holder elsewhere
+export function isSelfRecord(
+  our: { sessionId: string; hostname: string; pid: number },
+  rec: { sessionId?: string; hostname?: string; pid?: number },
+): boolean {
+  if (rec.sessionId && rec.sessionId === our.sessionId) return true;
+  return !!rec.hostname && !!rec.pid && rec.hostname === our.hostname && rec.pid === our.pid;
+}
+
+export function rankCandidates(candidates: Candidate[], taskClass: TaskClass): RankedCandidate[] {
+  const wl = LOCALITY_WEIGHT[taskClass];
+  return candidates
+    .map((c) => {
+      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps);
+      const locality = localityScore(c.kind, c.rttMs);
+      const capacity = capacityScore(c.nCtx);
+      // capacity and sameness are shown for fit, but a short subagent prompt does not need a big window
+      // the task-class blend stays decisive here
+      return { ...c, perf, locality, capacity, fit: c.same === undefined ? undefined : fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs).fit, score: Math.round((1 - wl) * perf * 10 + wl * locality) };
+    })
+    .sort(compareRanked); // usable first, then score, then capacity/sameness/name
+}
+
+export function ctxLabel(nCtx: number | null | undefined): string {
+  if (!nCtx || nCtx <= 0) return "ctx ?";
+  return nCtx >= 1024 * 1024 ? `ctx ${Math.round(nCtx / (1024 * 1024))}M` : `ctx ${Math.round(nCtx / 1024)}k`;
+}
+
+export function rankLine(r: RankedCandidate): string {
+  const bits = [
+    `perf ${r.perf.toFixed(1)}/10`,
+    r.fit === undefined ? "" : `fit ${r.fit.toFixed(1)}/10`,
+    `${ctxLabel(r.nCtx)} cap ${r.capacity === undefined ? "-" : r.capacity.toFixed(0)}/10`,
+    r.same === undefined ? "" : `same ${r.same.toFixed(0)}/10`,
+    `local ${r.locality.toFixed(0)}/100 (${r.kind}${r.rttMs ? `, ${Math.round(r.rttMs)}ms` : ""})`,
+    r.measuredTps
+      ? `measured ${r.measuredTps.toFixed(0)} decode tok/s`
+      : r.measuredPrefillTps
+        ? `measured ${r.measuredPrefillTps.toFixed(0)} prefill tok/s`
+        : `est speed ${r.modelProfile.speedEst.toFixed(0)}/10`,
+    r.own && !r.exclude ? "own slot — queues behind your turn, evicts your prefix cache" : "",
+  ].filter(Boolean);
+  return `${r.label ?? r.key}  score ${r.score}  [${bits.filter(Boolean).join(" · ")}]${r.exclude ? `  EXCLUDED: ${r.exclude}` : ""}`;
+}
+
+// rank candidates by fit for a migration, a live conversation moving to another box
+// availability is the first-order rule, everything usable sorts before everything excluded
+// so a worse-fit idle box always beats a perfect-fit busy one, and among usable ones fit decides
+export function rankForFit(candidates: Candidate[], taskClass: TaskClass = "code"): RankedCandidate[] {
+  return candidates
+    .map((c) => {
+      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps);
+      const locality = localityScore(c.kind, c.rttMs);
+      const { fit, capacity } = fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs);
+      // score is the fit itself, on a 0..100 scale
+      // locality is already one of fit's terms, and adding it again let a cramped LAN box beat a far roomier one over a few milliseconds of RTT
+      return { ...c, perf, locality, fit, capacity, score: Math.round(fit * 10) };
+    })
+    .sort(compareRanked);
+}
+
+// usable before excluded, then score, then deterministically more context, then closer, then name
+// without the tie-breaks equal scores fall back to registry order, which is alphabetical
+// that is how a 32k box once won a migration against a 262k one identical apart from its window
+export function compareRanked(a: RankedCandidate, b: RankedCandidate): number {
+  return (
+    (a.exclude ? 1 : 0) - (b.exclude ? 1 : 0) ||
+    b.score - a.score ||
+    (b.nCtx ?? 0) - (a.nCtx ?? 0) ||
+    (b.same ?? 0) - (a.same ?? 0) ||
+    String(a.label ?? a.key).localeCompare(String(b.label ?? b.key))
+  );
+}
+
+const CLASS_KEYWORDS: Array<[TaskClass, RegExp]> = [
+  ["light", /\b(list|count|rename|move|format|convert|cat|print|show me the (file|contents)|single (file|line))\b/i],
+  ["research", /\b(find|search|survey|scan|collect|compare|where (is|are)|locat|inspect|explor|summar)/i],
+  ["reasoning", /\b(plan|design|architect|analy[sz]|why|review|audit|optimize|secur|threat|prove|reason|evaluate|tradeoff|trade-off|vulnerab|idor)/i],
+  ["writing", /\b(essay|blog|docstring|readme|changelog|commit message|document|write up|draft (a|the) (doc|post|summary))/i],
+  ["code", /\b(implement|add |fix|refactor|write (a|the) (function|test|code)|build|debug|patch|extend)/i],
+];
+
+export function classifyTaskText(text: string): TaskClass {
+  for (const [cls, re] of CLASS_KEYWORDS) if (re.test(text)) return cls;
+  return "code"; // balanced default
+}
+
+export function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, x));
+}
+
+// LEASE IDLE POLICY
+// a lease is exclusive, but a session that is not using its box must not hold it hostage
+// an idle session's agent cannot flip anything since no turn is running to notice, so the signal is a timestamp
+// the holder publishes when it last used the claimed box plus the window it will hold it unused
+// every peer judges the claim itself, so nothing depends on the idle holder waking up
+export const LEASE_IDLE_CHOICES_MIN = [5, 15, 30, 60] as const;
+export const LEASE_IDLE_DEFAULT_MIN = 30;
+export const CLAIM_GRACE_CAP_MS = 5 * 60_000;
+// beyond this the two clocks disagree too much to trust, so no correction is applied
+export const SKEW_CAP_MS = 10 * 60_000;
+
+// snap a requested idle window to one of the offered intervals, 5 15 30 60 minutes
+export function snapLeaseIdleMin(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return LEASE_IDLE_DEFAULT_MIN;
+  return LEASE_IDLE_CHOICES_MIN.reduce(
+    (best, c) => (Math.abs(c - n) < Math.abs(best - n) ? c : best),
+    LEASE_IDLE_CHOICES_MIN[0] as number,
+  );
+}
+
+// grace before an expired claim is ignored, never longer than half the holder's own window
+export function claimGraceMs(idleMs: number): number {
+  return Math.min(CLAIM_GRACE_CAP_MS, idleMs / 2);
+}
+
+export interface LeaseClaimSignal {
+  leaseExpired?: boolean | null; // the holder itself says it released for idleness
+  leaseIdleMs?: number | null; // window the holder declared, null means it never auto-releases
+  leaseActiveAt?: number | null; // epoch ms of its last real use, on the holder's clock
+  holderNow?: number | null; // the holder's clock at the moment we polled it
+  lastSeen: number; // our clock at the moment we polled it
+  now: number; // our clock now
+}
+
+// is a peer's exclusive claim still live
+// ignored when the holder published it as idle-released, or when its declared window passed since its last use of the box
+// clock drift between machines is removed from the holder's own poll timestamp, so skew can neither shorten nor extend a window
+// a claim with no timing data from an older build is respected normally, fail closed on missing information
+export function claimRespected(claim: string | null, r: LeaseClaimSignal): boolean {
+  if (!claim) return false;
+  if (r.leaseExpired === true) return false;
+  const idleMs = Number(r.leaseIdleMs);
+  const activeAt = Number(r.leaseActiveAt);
+  if (!(idleMs > 0) || !Number.isFinite(activeAt)) return true;
+  // a clock-skew correction between the holder clock and ours
+  // it is dropped when either side is missing or absurd, since Number(null) is 0 and that
+  // coerced skew of decades made every claim from such a peer look eternally fresh, which
+  // silently disabled idle release for a peer on an older build
+  const holderNow = Number(r.holderNow);
+  const seen = Number(r.lastSeen);
+  const rawSkew = holderNow > 0 && seen > 0 ? holderNow - seen : 0;
+  const skew = Math.abs(rawSkew) > SKEW_CAP_MS ? 0 : rawSkew;
+  return r.now - (activeAt - skew) <= idleMs + claimGraceMs(idleMs);
+}

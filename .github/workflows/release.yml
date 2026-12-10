@@ -1,0 +1,283 @@
+name: release
+
+# Manually run, this is the release act, nothing here happens on push.
+# Dispatch from Actions, Release, Run workflow, or with a token against the
+# workflow_dispatch endpoint.
+#
+# It verifies, bumps package.json, prepends a CHANGELOG entry generated from the
+# commits, commits, tags v<version>, opens the GitHub release with that same body,
+# and publishes that same commit to npm. Hosts install from npm, so
+# the tag and the published tarball must describe one identical tree. The commit
+# and the push are performed by CI on a human trigger, an agent session never
+# does either.
+#
+# Secrets required on the repo: NPM_TOKEN, only for the bootstrap release. npm
+# publishes by OIDC once a trusted publisher is configured on the package, at
+# which point this secret is deleted and the id-token permission above is enough. LEAK_TERMS is optional and holds the private
+# privacy terms as JSON so CI can enforce them too. The commit is authored by the CI identity below
+# and GitHub signs it with its own bot key.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override the derived version, leave empty to derive it from the commits"
+        required: false
+        default: ""
+      dist_tag:
+        description: "npm dist-tag to publish under"
+        required: false
+        default: "latest"
+
+permissions:
+  contents: write
+  id-token: write # OIDC, npm reads this claim to mint a short lived publish token
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # tags are needed for the first-release exception
+          persist-credentials: true
+
+      # npm states trusted publishing needs npm CLI 11.5.1 or later and Node 22.14.0 or higher, and
+      # Node 22 ships an npm older than that, so the runner gets Node 24. Caching is off because a
+      # release build must never resolve from a cache left behind by an earlier dispatch.
+      - name: Set up node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      # The private terms live outside the tree, so without this step CI only has the generic rules.
+      # LEAK_TERMS is a repository secret holding the terms as JSON, and an unset secret writes
+      # nothing rather than an empty file, so a missing secret weakens no rule, it only narrows scope.
+      - name: Restore the privacy terms
+        env:
+          LEAK_TERMS: ${{ secrets.LEAK_TERMS }}
+        run: |
+          if [ -n "${LEAK_TERMS}" ]; then
+            printf '%s\n' "${LEAK_TERMS}" > local-terms.json
+            echo "privacy terms restored, $(node -p "JSON.parse(require('fs').readFileSync('local-terms.json','utf8')).terms.length") terms"
+          else
+            echo "no LEAK_TERMS secret, generic rules only, run the checker locally before publishing"
+          fi
+
+      # The suites import the peer packages, pi supplies them at runtime but CI has to have them on
+      # disk. There is no lockfile, so a plain install is the only option, and the runner is fresh
+      # every dispatch so nothing stale can be carried in.
+      - name: Install peers
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      # The gate. A release that cannot pass the fleet tests is not a release.
+      - name: Test
+        run: npm test
+
+      # The version comes from the commits unless a human typed one. feat is a minor bump, fix and perf
+      # are patches, and a bang after the type or a BREAKING CHANGE footer is major. Everything else
+      # earns nothing, so a range of maintenance commits refuses instead of inventing a number.
+      - name: Decide the version
+        run: |
+          node -e '
+            const cp = require("child_process");
+            const fs = require("fs");
+            const git = (...a) => cp.execFileSync("git", a, { encoding: "utf8" });
+            const typed = (process.argv[1] || "").trim();
+            const env = process.env.GITHUB_ENV;
+            const tags = git("tag", "-l", "v*", "--sort=-v:refname").split("\n").filter(Boolean);
+            const range = tags.length ? `${tags[0]}..HEAD` : "";
+            const log = (fmt) => (git("log", ...(range ? [range] : []), fmt) + "").split("\n");
+            const head = /^(\w+)(\([^)]*\))?!?:/;
+            const kinds = { feat: 2, fix: 1, perf: 1 };
+            let kind = 0;
+            // the entry has three groups, a feat is a feature, a fix is a bug fix, and everything
+            // else that carries a conventional type is a chore
+            const groups = { Features: [], "Bug fixes": [], Chores: [] };
+            const bucket = { feat: "Features", fix: "Bug fixes" };
+            for (const s of log("--format=%s")) {
+              const m = head.exec(s);
+              if (!m) continue;
+              const type = m[1].toLowerCase();
+              if (/^\w+(\([^)]*\))?!:/.test(s)) kind = 3;
+              if ((kinds[type] || 0) > kind) kind = kinds[type];
+              groups[bucket[type] || "Chores"].push(s.replace(head, "").trim());
+            }
+            // a footer is the only signal that lives in the body rather than the subject line
+            if (log("--format=%B").some((l) => l.startsWith("BREAKING CHANGE"))) kind = 3;
+            const names = ["none", "patch", "minor", "major"];
+            const write = (k, v) => fs.appendFileSync(env, `${k}=${v}\n`);
+            if (typed) {
+              write("VERSION", typed);
+              write("KIND", "given");
+              console.log(`version given by hand, ${typed}`);
+            } else if (!tags.length) {
+              const cur = require("./package.json").version;
+              write("VERSION", cur);
+              write("KIND", "first");
+              console.log(`no v* tag yet, first release at the packaged version ${cur}`);
+            } else if (kind === 0) {
+              console.error(`nothing releasable since ${tags[0]}, every subject is chore, docs, ci, test or style`);
+              console.error("type a version by hand if this range really needs a release");
+              process.exit(1);
+            } else {
+              const cur = require("./package.json").version.split(".").map(Number);
+              // kind counts up as the bump gets bigger while the digit index counts down, so the
+              // digit to raise is the mirror of the kind, major hits 0 and patch hits 2
+              const digit = 3 - kind;
+              const next = [0, 1, 2].map((i) => (i < digit ? cur[i] : i === digit ? cur[i] + 1 : 0));
+              const v = next.join(".");
+              write("VERSION", v);
+              write("KIND", names[kind]);
+              console.log(`${names[kind]} bump from the commits since ${tags[0]}, ${cur.join(".")} -> ${v}`);
+            }
+            const body = ["Features", "Bug fixes", "Chores"].filter((g) => groups[g].length)
+              .map((g) => `### ${g}\n\n` + groups[g].map((x) => `- ${x}`).join("\n")).join("\n\n");
+            const notesFile = `${process.env.RUNNER_TEMP}/release-notes.md`;
+            fs.writeFileSync(notesFile, `${body || "- maintenance release."}\n`);
+            write("NOTES_FILE", notesFile);
+
+            const counts = ["Features", "Bug fixes", "Chores"].filter((g) => groups[g].length)
+              .map((g) => `${g} ${groups[g].length}`).join(", ") || "nothing conventional";
+            console.log(`notes, ${counts}`);
+          ' "${{ github.event.inputs.version }}"
+
+      - name: Show what will be released
+        run: |
+          echo "version $VERSION, bump kind $KIND"
+          cat "$NOTES_FILE"
+        env:
+          VERSION: ${{ env.VERSION }}
+          KIND: ${{ env.KIND }}
+          NOTES_FILE: ${{ env.NOTES_FILE }}
+
+      - name: Validate the version
+        run: |
+          node -e '
+            const want = process.argv[1];
+            if (!/^\d+\.\d+\.\d+$/.test(want)) {
+              console.error(`version must be MAJOR.MINOR.PATCH, got ${want}`); process.exit(1);
+            }
+            const cur = require("./package.json").version.split(".").map(Number);
+            const parts = want.split(".").map(Number);
+            const at = parts.findIndex((v, i) => v !== cur[i]);
+            // The first release is the one exception to "must increase", since
+            // package.json already carries that version and no tag exists yet.
+            // the tag list is read with execFileSync and an argument array, because this whole
+            // script sits inside a shell single-quoted string and a nested quote would end it early
+            const first = require("child_process").execFileSync("git", ["tag", "-l", "v*"]).toString().trim() === "";
+            if (first && want === cur.join(".")) { console.log(`first release, v${want}`); process.exit(0); }
+            if (at < 0) { console.error(`v${want} equals the current version, bump it`); process.exit(1); }
+            if (parts[at] < cur[at]) { console.error(`v${want} is lower than the current ${cur.join(".")}`); process.exit(1); }
+            // The first differing digit IS the bump kind. major means the published
+            // wire contract changed, see AGENTS.md, and anything less must not
+            // claim a major bump or mixed-build hosts stop being obvious about it.
+            console.log(`bump: ${["major", "minor", "patch"][at]} (${cur.join(".")} -> ${want})`);
+          ' "$VERSION"
+        env:
+          VERSION: ${{ env.VERSION }}
+
+      # Refuse to publish over a version npm already holds, which would otherwise
+      # pass every check above and fail at the registry step.
+      - name: Check the version is unpublished
+        env:
+          VERSION: ${{ env.VERSION }}
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "npm already has $NAME@$VERSION" >&2; exit 1
+          fi
+
+      # A credential that cannot publish is the most common way this run fails, so it is checked
+      # before anything is written or pushed. whoami prints only the user, never the credential.
+      - name: Check the npm credential
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN is not set on this repository" >&2; exit 1
+          fi
+          echo "publishing as $(npm whoami)"
+
+      - name: Bump the version and write the changelog
+        env:
+          VERSION: ${{ env.VERSION }}
+          NOTES_FILE: ${{ env.NOTES_FILE }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            const body = fs.readFileSync(process.env.NOTES_FILE, "utf8").trim();
+            const entry = `## [${process.env.VERSION}] - ${new Date().toISOString().slice(0, 10)}\n\n${body}\n\n`;
+            const log = fs.readFileSync("CHANGELOG.md", "utf8");
+            // the first release ships with its own heading already written by hand, and two headings
+            // for one version would make pi read the changelog twice under one banner
+            if (log.includes(`## [${process.env.VERSION}]`)) {
+              console.log(`CHANGELOG already carries [${process.env.VERSION}], leaving it as written`);
+            } else {
+              const at = log.indexOf("\n## "); // after the leading prose block
+              fs.writeFileSync("CHANGELOG.md", at < 0 ? log.trimEnd() + "\n\n" + entry : log.slice(0, at + 1) + entry + log.slice(at + 1));
+              console.log(`CHANGELOG entry prepended for ${process.env.VERSION}`);
+            }
+          '
+
+      # Publishing runs before anything is pushed, so a registry rejection leaves no tag and no
+      # release behind, and the retry does not look like a taken version.
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ github.event.inputs.dist_tag }}
+        run: npm publish --access public --tag "${DIST_TAG}"
+
+      # Stage one, the bootstrap. npm creates a trusted publisher per package, so the package has
+      # to exist before OIDC can publish it, and the token goes away once that publisher is set.
+      - name: Commit, tag and push
+        env:
+          VERSION: ${{ env.VERSION }}
+        run: |
+          git config user.name "slice-of-pi release"
+          git config user.email "release@slice-of-pi.invalid"
+          git add package.json CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "nothing to bump, this release ships the tree exactly as it is"
+          else
+            git commit -m "release ${VERSION}"
+          fi
+          # re-dispatching a version whose tag already exists must stop here rather than move a
+          # published tag onto a new commit, npm would still accept the number if an earlier
+          # attempt pushed the tag and then failed to publish
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "v${VERSION} already exists, that version number is taken" >&2
+            echo "delete the tag on GitHub or dispatch a higher version" >&2
+            exit 1
+          fi
+          git tag "v${VERSION}"
+          git push origin "HEAD:${{ github.ref_name }}" "v${VERSION}"
+
+      # The same body a host reads in the Extension Updates banner, on the GitHub release for the tag.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ env.VERSION }}
+          NOTES_FILE: ${{ env.NOTES_FILE }}
+        run: |
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release edit "v${VERSION}" --title "v${VERSION}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "v${VERSION}" --verify-tag --title "v${VERSION}" --notes-file "$NOTES_FILE"
+          fi
+
+      - name: What to run on each host
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          echo "First install, once per host:"
+          echo "  pi install npm:$NAME@${{ github.event.inputs.dist_tag }}"
+          echo "Thereafter:"
+          echo "  pi update --extensions"
+          echo "Check:"
+          echo "  pi list"
+          echo "Then /reload, or start a new session, on any session that is already open."

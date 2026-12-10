@@ -40,8 +40,9 @@ and `fleet_status`, which is the same view the model reads before it delegates.
 ## Behaviour worth knowing
 
 **A leased box is never a dispatch target**, not by another session and not by the session holding it.
-Every server here runs a single slot, so a child placed there would wait behind the turn that spawned
-it while that turn waits on the child.
+A llama.cpp server that serves one request at a time holds that slot for the owning turn, so a child
+placed there would wait behind the turn that spawned it while that turn waits on the child. The rule holds
+at any slot count, since a lease means the machine is spoken for.
 
 **A lease needs loopback or LAN reachability.** A box reachable only over the tailnet cannot be
 leased, since that would let a remote session push people off a machine they are using on their own
@@ -66,15 +67,15 @@ The line above the editor carries the same state:
 ⛁ fleet: 3/5 idle · slot: idle · ⚑ holding gpu1 · expiration: 30 min · subagents: remote · announce:8790
 ```
 
-`slot:` is the box this conversation runs on and it is live, not poll-stale, because our own turn or
-one of our children on that server reads busy at once.
+`slot:` is the box this conversation runs on and it is live rather than poll-stale, because the session's
+own turn or one of its children on that server reads busy at once.
 
 ## Delegation
 
 Every turn carries a live `fleet` section in the system prompt, built from current slot state, so it
 can never advertise a box that is busy. It names the idle boxes, states the own-slot policy, and says
 what belongs on a slot. The argument is economics, a local read costs nothing while a child costs a whole
-model run, so the steps that have to think go out and free local I/O stays here. One fan-out
+model run, so the steps that have to think go out and free local I/O stays local. One fan-out
 call is cheaper than the local grind it replaces, which is why `fleet_batch` exists.
 
 A bound on local tool calls was implemented, measured, and removed. A capable model delegated on its

@@ -1039,7 +1039,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // the box half of a claim key in names, the model half is implied by the model this
-  // session stands on and every server here serves one model anyway
+  // session stands on, since a llama.cpp server serves one model at a time
   function boxNameOf(key: string): string {
     const i = key.indexOf("/");
     const srv = i < 0 ? key : key.slice(0, i);

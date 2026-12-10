@@ -1,6 +1,6 @@
 {
   "name": "pi-slice-of-pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Tailscale fleet control for pi: exclusive model leases, live slot tracking, and subagents on idle cluster slots.",
   "type": "module",
   "license": "MIT",

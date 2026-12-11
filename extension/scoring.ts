@@ -583,7 +583,8 @@ export function snapLeaseIdleMin(v: unknown): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) return LEASE_IDLE_DEFAULT_MIN;
   return LEASE_IDLE_CHOICES_MIN.reduce(
-    (best, c) => (Math.abs(c - n) < Math.abs(best - n) ? c : best),
+    // a tie rounds up, since a hold shorter than the human asked for releases the box before they meant
+    (best, c) => (Math.abs(c - n) <= Math.abs(best - n) ? c : best),
     LEASE_IDLE_CHOICES_MIN[0] as number,
   );
 }

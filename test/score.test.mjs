@@ -230,9 +230,12 @@ assert.equal(isSelfRecord(SELF, { sessionId: "pi-desk1-7", hostname: "desk1", pi
 assert.equal(isSelfRecord(SELF, { sessionId: "", hostname: "", pid: 0 }), false, "empty fields are not identity");
 
 // lease idle policy, the window the holder offers and what peers do with it
-for (const [want, got] of [[5, 5], [15, 15], [30, 30], [60, 60], [20, 15], [25, 30], [45, 30], [50, 60], [7, 5], [1000, 60], [0, 30], [undefined, 30], ["nope", 30]]) {
-  assert.equal(snapLeaseIdleMin(want), got, `idle window ${String(want)} snaps to ${got} min (nearest interval, ties down)`);
+for (const [want, got] of [[5, 5], [15, 15], [30, 30], [60, 60], [20, 15], [25, 30], [45, 60], [50, 60], [7, 5], [1000, 60], [0, 30], [undefined, 30], ["nope", 30]]) {
+  assert.equal(snapLeaseIdleMin(want), got, `idle window ${String(want)} snaps to ${got} min (nearest interval, ties up)`);
 }
+// a tie between two intervals keeps at least what was asked, it never halves the hold
+assert.equal(snapLeaseIdleMin(10), 15, "10 min sits midway between 5 and 15 and must not be held for 5");
+assert.equal(snapLeaseIdleMin(22.5), 30, "a midway ask rounds up to the longer hold");
 assert.deepEqual([...LEASE_IDLE_CHOICES_MIN], [5, 15, 30, 60], "the offered intervals are 5/15/30/60");
 assert.equal(claimGraceMs(30 * 60_000), 5 * 60_000, "grace is capped at 5 min, not half an hour");
 assert.equal(claimGraceMs(1500), 750, "short (test-sized) windows get a proportionate grace");

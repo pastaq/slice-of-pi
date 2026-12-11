@@ -311,6 +311,33 @@ async function main() {
   await commands.lease.handler("subagents remote", ctx);
   ctx.model = modelBefore;
 
+  // the queue shares one reservation ledger with dispatched children, so queued work never
+  // lands on a child's box. quiesce first so both boxes are genuinely idle, hold one with a
+  // detached child, and prove the queue takes the other instead of stacking on the busy one
+  const keyA = `srv-${createHash("sha1").update(fingerprintProps(PROPS_A)).digest("hex").slice(0, 10)}/alpha.m`;
+  let quiesceOpts = freshOpts();
+  const quiesce = Date.now() + 30_000;
+  while (Date.now() < quiesce) {
+    quiesceOpts = freshOpts();
+    for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: quiesceOpts }, ctx);
+    if (/Idle and unclaimed right now, 2 of them/.test(quiesceOpts.sections.fleet ?? "")) break;
+    await sleep(500);
+  }
+  assert.match(quiesceOpts.sections.fleet ?? "", /Idle and unclaimed right now, 2 of them/, "both boxes are back in the reservation ledger before the occupy case, got: " + (quiesceOpts.sections.fleet ?? ""));
+  const occupy = await tools.fleet_batch.execute("t", { tasks: [{ task: "hold one box a while" }] }, undefined, undefined, ctx);
+  const occ = occupy.details?.dispatched?.[0];
+  assert.ok(occ, "the occupying child got a box, got " + JSON.stringify(occupy.details) + " / " + (occupy.content?.[0]?.text ?? ""));
+  const wantFree = (occ.provider === "box_a" ? keyB : keyA).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  await commands.lease.handler("queue land on the free box not the busy one", ctx);
+  const notesBefore = notes.length;
+  await commands.lease.handler("queue", ctx);
+  const listing = notes.slice(notesBefore).join("\n");
+  assert.match(listing, new RegExp(`running on ${wantFree}`), "queued work lands on the free box while a child holds the other, got: " + listing);
+  const bothDone = sent.length + 2, bothDeadline = Date.now() + 20000;
+  while (sent.length < bothDone && Date.now() < bothDeadline) await sleep(300);
+  assert.ok(sent.length >= bothDone, "the occupying child and the queued child both report themselves");
+  await commands.lease.handler("queue clear", ctx);
+
   // 11, the doctrine names the queue, so the model knows queued work exists without being told
   a.state.busy = false;
   await commands.lease.handler("queue a task the doctrine should mention", ctx);

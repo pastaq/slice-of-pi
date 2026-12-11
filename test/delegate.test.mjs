@@ -297,6 +297,17 @@ async function main() {
   assert.match(opts.sections.fleet, /Queue, \d+ human task/, "the section reports the queue, got: " + opts.sections.fleet);
   await commands.lease.handler("queue clear", ctx);
 
+  // 12, twelve finished children leave the eight most recent, so a long session cannot grow the map forever
+  let history = "";
+  for (let i = 0; i < 12; i++) {
+    await tools.fleet_subagent.execute("t", { task: `quick child ${i}`, wait: true }, undefined, undefined, ctx);
+    history = (await tools.fleet_results.execute("t", {}, undefined, undefined, ctx)).content?.[0]?.text ?? "";
+  }
+  const finishedAt = history.split("\n").findIndex((l) => /^finished/.test(l));
+  assert.ok(finishedAt >= 0, "fleet_results still reports a finished section, got " + history);
+  const rows = history.slice(finishedAt).split("\n").filter((l) => l.startsWith("  ")).length;
+  assert.ok(rows <= 8, "at most eight finished jobs survive, got " + rows);
+
   a.srv.close();
   b.srv.close();
   http.globalAgent.destroy?.();

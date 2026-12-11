@@ -1796,6 +1796,23 @@ export default function (pi: ExtensionAPI) {
     detached: boolean;
   };
   const childJobs = new Map<string, ChildJob>();
+  // a finished job is history, and a session that runs children all day cannot keep every one of them
+  const CHILD_HISTORY = 8;
+  // a chatty child streams for as long as it runs, so only the tail it ends on is kept
+  const CHILD_OUT_KEEP = 65_536;
+
+  // the eight most recent finished jobs are what fleet_results and the human still ask for
+  function pruneChildJobs(): void {
+    const done = [...childJobs.values()].filter((j) => j.status === "done");
+    if (done.length <= CHILD_HISTORY) return;
+    done.sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+    for (const j of done.slice(CHILD_HISTORY)) childJobs.delete(j.id);
+  }
+
+  function keepTail(text: string, chunk: string): string {
+    const kept = text + chunk;
+    return kept.length > CHILD_OUT_KEEP ? kept.slice(-CHILD_OUT_KEEP) : kept;
+  }
 
   function startChild(
     model: { provider: string; id: string },
@@ -1836,7 +1853,7 @@ export default function (pi: ExtensionAPI) {
       });
       let lastPush = 0;
       child.stdout?.on("data", (d) => {
-        job.out += d;
+        job.out = keepTail(job.out, String(d));
         const now = Date.now();
         if (onUpdate && now - lastPush > 2000) {
           lastPush = now;
@@ -1844,11 +1861,12 @@ export default function (pi: ExtensionAPI) {
         }
       });
       child.stderr?.on("data", (d) => {
-        job.err += d;
+        job.err = keepTail(job.err, String(d));
       });
       child.on("error", (e) => {
         job.status = "done";
         job.finishedAt = Date.now();
+        pruneChildJobs();
         childKeys.delete(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse();
@@ -1858,6 +1876,7 @@ export default function (pi: ExtensionAPI) {
         job.code = code;
         job.status = "done";
         job.finishedAt = Date.now();
+        pruneChildJobs();
         childKeys.delete(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse(); // the work finished on our box, recently
@@ -1923,7 +1942,7 @@ export default function (pi: ExtensionAPI) {
   function jobLines(): string[] {
     const all = [...childJobs.values()];
     const live = all.filter((j) => j.status === "running");
-    const doneJobs = all.filter((j) => j.status === "done").slice(-8).reverse();
+    const doneJobs = all.filter((j) => j.status === "done").slice(-CHILD_HISTORY).reverse();
     const lines: string[] = [];
     lines.push(live.length ? `running (${live.length}):` : "running: none");
     for (const j of live)

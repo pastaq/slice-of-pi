@@ -19,7 +19,7 @@ const QUALITY_BY_QUANT: Array<[RegExp, number]> = [
   // ternary quants such as TQ2_0 are the weakest family llama.cpp ships, and are what tq2 in a path means
   // it must not read as mid quality just because the string does not contain iq2
   [/tq2|(?:^|[-_.])tq1|tq1_5|tq1_0/, 1.8],
-  [/iq2_??s|iq2_x|iq2|(?:^|[-_.])q2/, 3.0],
+  [/iq2|(?:^|[-_.])q2/, 3.0],
   [/iq1|(?:^|[-_.])q1/, 1.5],
 ];
 

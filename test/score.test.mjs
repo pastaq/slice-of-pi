@@ -26,6 +26,7 @@ import {
   LEASE_IDLE_CHOICES_MIN,
   claimGraceMs,
   claimRespected,
+  saneName,
   snapLeaseIdleMin,
 } from "../extension/scoring.ts";
 
@@ -237,6 +238,14 @@ for (const [want, got] of [[5, 5], [15, 15], [30, 30], [60, 60], [20, 15], [25, 
 assert.equal(snapLeaseIdleMin(10), 15, "10 min sits midway between 5 and 15 and must not be held for 5");
 assert.equal(snapLeaseIdleMin(22.5), 30, "a midway ask rounds up to the longer hold");
 assert.deepEqual([...LEASE_IDLE_CHOICES_MIN], [5, 15, 30, 60], "the offered intervals are 5/15/30/60");
+// a peer's name for the box it holds is printed as-is, so it takes the same bound as a key part
+assert.equal(saneName("box_b/Model-Alpha"), "box_b/Model-Alpha", "a normal claim name survives");
+assert.equal(saneName("  box_b/Model-Alpha  "), "box_b/Model-Alpha", "surrounding space is trimmed");
+assert.equal(saneName("two words"), "", "whitespace inside is not a name");
+assert.equal(saneName(`srv-${"a".repeat(80)}`), "", "a peer cannot print a line of its own length");
+assert.equal(saneName("x".repeat(81)), "", "over 80 chars is dropped");
+assert.equal(saneName(null), "", "absent is empty");
+assert.equal(saneName(7), "", "a number is not a name");
 assert.equal(claimGraceMs(30 * 60_000), 5 * 60_000, "grace is capped at 5 min, not half an hour");
 assert.equal(claimGraceMs(1500), 750, "short (test-sized) windows get a proportionate grace");
 

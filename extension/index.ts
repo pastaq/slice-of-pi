@@ -34,6 +34,7 @@ import {
   rankLine,
   samenessScore,
   ctxLabel,
+  saneName,
   snapLeaseIdleMin,
   type Candidate,
   type HostKind,
@@ -571,6 +572,9 @@ export default function (pi: ExtensionAPI) {
       const peerKey = (key: string | null, holderName: string | null): string | null =>
         key ? resolvePeerKey(canonKey(key), str(j.leasingFp), holderName) : null;
       const ts = String(j.ts ?? "");
+      // a peer's own names are printed as-is, so they take the same bound as the model part of a key
+      const holderModel = saneName(j.modelName) || null;
+      const holderLease = saneName(j.leasingName) || null;
       return {
         kind: "data",
         rec: {
@@ -579,11 +583,11 @@ export default function (pi: ExtensionAPI) {
           pid: j.pid,
           sessionId: j.sessionId,
           hostname: String(j.hostname ?? ""),
-          modelName: str(j.modelName),
-          model: peerKey(str(j.model), str(j.modelName)) ?? "",
-          leasing: peerKey(str(j.leasing), str(j.leasingName)),
+          modelName: holderModel,
+          model: peerKey(str(j.model), holderModel) ?? "",
+          leasing: peerKey(str(j.leasing), holderLease),
           leasingFp: str(j.leasingFp),
-          leasingName: str(j.leasingName),
+          leasingName: holderLease,
           childSids: Array.isArray(j.childSids) ? j.childSids.map(String) : [],
           leaseActiveAt: num(j.leaseActiveAt),
           leaseIdleMs: num(j.leaseIdleMs),

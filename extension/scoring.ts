@@ -658,3 +658,11 @@ export function claimSigned(fleetKey: string, r: ClaimSignal): boolean {
   if (!(at > 0)) return false;
   return r.now - at <= CLAIM_FRESH_MS && at - r.now <= CLAIM_NEW_MS;
 }
+
+// a peer publishes its own name for the box it holds, and that string is printed as-is
+// so bound it the way displayKey bounds a model part: short, no whitespace, never a raw fingerprint
+export function saneName(v: unknown): string {
+  const s = typeof v === "string" ? v.trim() : "";
+  if (!s || /\s/.test(s) || s.length > 80) return "";
+  return s;
+}

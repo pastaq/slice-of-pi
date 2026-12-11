@@ -84,6 +84,9 @@ cannot be unstored, only rewritten.
 
 ## Invariants that must not break
 
+- A holder is named by a short tag of its session id and never by its host, address, session name or working
+  directory, since a peer may be working on something confidential. `label` and `cwd` are not published and
+  `peerTag` is the only way a holder reaches a notice.
 - A claim is a live announcement, not stored state, and it disappears at the next peer poll once the session is
   gone.
 - Only loopback and LAN reachable machines can be leased. Cloud and tailnet-only boxes are refused with a note
@@ -131,7 +134,7 @@ cannot be unstored, only rewritten.
 
 ## Wire contract
 
-`GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `label`, `cwd`, `model`, `modelName`, `leasing`,
+`GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `model`, `modelName`, `leasing`,
 `leasingFp`, `leasingName`, `leaseActiveAt`, `leaseIdleMs`, `leaseExpired`, `subagents`, `childSids`, `ts` and
 `port`.
 

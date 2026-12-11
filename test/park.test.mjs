@@ -151,7 +151,12 @@ async function main() {
   assert.match(since(n2), /parked here without compacting/, `the human is told plainly: ${since(n2)}`);
   assert.match(since(n2), /moves itself as soon as a box frees/, `and what happens next: ${since(n2)}`);
   assert.match(since(n2), /\d+ leased/, `and what is in the way: ${since(n2)}`);
-  assert.match(lastWidget(), /parked on box_d \u00b7 ownerbox holds it/, `the status line carries the state: ${lastWidget()}`);
+  assert.match(lastWidget(), /parked on box_d \u00b7 peer [0-9a-f]{4} holds it/, `the status line carries the state: ${lastWidget()}`);
+  // every holder is a tag, so no host, session name, working directory or session id of theirs reaches the screen
+  const shown = notes.concat(widgets).join("\n");
+  for (const secret of ["elsewhere", "ownerbox", "holder one", "holder two", "pi-holder-1", "pi-holder-2", "/tmp"]) {
+    assert.ok(!shown.includes(secret), `the holder's own details must not reach the screen, found ${secret}:\n${shown}`);
+  }
 
   // a full fleet must not nag, one notice per claim, checked over several sweeps
   await sleep(8000);

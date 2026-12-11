@@ -123,8 +123,10 @@ async function parent() {
   const b = kids.find((k) => k.name === "B").out;
   t("A claims its key", a.includes("exclusively yours") && a.includes("testprov/m1"));
   t("B claims its key", b.includes("exclusively yours") && b.includes("testprov/m2"));
-  t("A sees B's claim", a.includes("claims (1)") && a.includes("testprov/m2") && a.includes("mock session B"));
-  t("B sees A's claim", b.includes("claims (1)") && b.includes("testprov/m1") && b.includes("mock session A"));
+  t("A sees B's claim by tag", a.includes("claims (1)") && a.includes("testprov/m2") && /peer [0-9a-f]{4}/.test(a));
+  t("B sees A's claim by tag", b.includes("claims (1)") && b.includes("testprov/m1") && /peer [0-9a-f]{4}/.test(b));
+  t("the announce carries no session name and no working directory", claims.every((c) => c.label === undefined && c.cwd === undefined));
+  t("and neither name reaches the other session's screen", !a.includes("mock session B") && !b.includes("mock session A"));
   t("selecting B's key was refused outright", a.includes("is claimed") && a.includes("reverted to testprov/m1"));
   t("session flags persist a subagents field", a.includes('slice-of-pi-lease') && a.includes('"subagents":"remote"'));
   t("selection of B's key bounced", a.includes("testprov/m2 is claimed") && a.includes("reverted to testprov/m1") && a.includes("SET testprov/m1"));
@@ -134,7 +136,7 @@ async function parent() {
   const aKid = kids.find((k) => k.name === "A");
   while (!aKid.out.includes("READY2") && Date.now() < takeDeadline) await sleep(200);
   const a2 = aKid.out;
-  t("A can claim the key over B, naming who moves", a2.includes("Currently on it:") && a2.includes("being pushed out") && a2.includes("mock session B"));
+  t("A can claim the key over B, naming who moves by tag", a2.includes("Currently on it:") && a2.includes("being pushed out") && /Currently on it: peer [0-9a-f]{4}/.test(a2) && !a2.includes("mock session B"));
   t("and A actually got onto it (claim first, then switch)", a2.includes("moved this session onto testprov/m2") && a2.includes("SET testprov/m2"));
 
   for (const k of kids) k.p.kill("SIGTERM");

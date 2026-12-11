@@ -24,7 +24,7 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | --- | --- |
 | `/lease` | settings list, space toggles, esc closes |
 | `/lease set_lease on\|off` | claim or release this session's model |
-| `/lease set_lease <provider/model>` | claim that model and move onto it, naming who is pushed off |
+| `/lease set_lease <provider/model>` | claim that model and move onto it, naming the session pushed off by tag |
 | `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
@@ -94,9 +94,13 @@ long reply out of recall. Refusing free local work to buy GPU time is backwards.
 are `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS` and
 `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
 
-`GET /lease` is unauthenticated on the tailnet and publishes session id, version, label, cwd, model and
-claim. It is how claims resolve across different `models.json` views, and a peer's raw fingerprint is
-never printed to a human.
+`GET /lease` is unauthenticated on the tailnet and publishes session id, version, pid, hostname, model and
+claim. It is how claims resolve across different `models.json` views.
+
+A session name and a working directory are never published and never printed, since a peer may be working
+on something confidential. Every surface that reports a holder, the eviction notice, a claim refusal, the
+widget, `/lease status`, `/rank` and `fleet_status`, names it as a short tag of its session id, `peer 3f9a`,
+and a peer's raw fingerprint is never printed either.
 
 ## Tests
 

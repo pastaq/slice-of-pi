@@ -82,9 +82,8 @@ interface PeerSession {
   port: number;
   pid: number;
   sessionId: string;
+  // a peer host is read for self-detection only, it never reaches a notice
   hostname: string;
-  label: string;
-  cwd: string;
   model: string;
   modelName?: string | null; // the holder's own name for that model
   leasing: string | null; // model key this session exclusively claims
@@ -265,7 +264,7 @@ export default function (pi: ExtensionAPI) {
   const FLEE_MEMORY_MS = 10 * 60_000;
   let pendingEvict: { key: string; holder: PeerSession } | undefined;
   // a full fleet parks us on the box we were pushed off rather than destroying the context
-  let parked: { key: string; holderId: string; short: string; host: string; since: number } | undefined;
+  let parked: { key: string; holderId: string; tag: string; since: number } | undefined;
   const parkedNoted = new Map<string, number>(); // one notice per foreign claim, a full fleet must not nag
   const EVICT_COMPACT_WAIT_MS = 90_000; // compaction can queue behind the holder
   // a conversation at or under this share of the landing box's window moves without compaction
@@ -351,7 +350,7 @@ export default function (pi: ExtensionAPI) {
     if (nameById.has(srv) && saneModel(i > 0 ? key.slice(i + 1) : "")) return displayKey(key);
     // not a server we can name, so show the holder's own name and never a fingerprint
     const mine = rec.leasingName;
-    return mine ? `${mine} (as named on ${rec.hostname || rec.ip})` : displayKey(key);
+    return mine ? mine : displayKey(key);
   };
 
   let discovered: string[] = [];
@@ -371,8 +370,6 @@ export default function (pi: ExtensionAPI) {
       v: PKG_VERSION,
       pid: process.pid,
       hostname: hostname(),
-      label: c?.sessionManager.getSessionName?.() || "",
-      cwd: c?.cwd ?? "",
       model: c?.model ? modelKey(c.model) : "",
       // what we call our own model, so peers can name it when their fleet view of this server differs from ours
       modelName: c?.model?.provider && c?.model?.id ? `${c.model.provider}/${c.model.id}` : null,
@@ -525,8 +522,6 @@ export default function (pi: ExtensionAPI) {
           pid: j.pid,
           sessionId: j.sessionId,
           hostname: String(j.hostname ?? ""),
-          label: String(j.label ?? ""),
-          cwd: String(j.cwd ?? ""),
           modelName: str(j.modelName),
           model: peerKey(str(j.model), str(j.modelName)) ?? "",
           leasing: peerKey(str(j.leasing), str(j.leasingName)),
@@ -935,7 +930,7 @@ export default function (pi: ExtensionAPI) {
       // and a child at once, the child queues behind us while we sit waiting on it, a deadlock not a gain
       if (leasingEnabled && !!heldKey && key === heldKey && !leaseExpired) exclude = "leased to this session, never tasked";
       const claim = leasedByOther(key);
-      if (!exclude && claim) exclude = `claimed by ${claim.hostname || claim.ip}`;
+      if (!exclude && claim) exclude = `claimed by ${peerTag(claim)}`;
       // evidence order, what the server says it serves through /props, then the id and name in models.json
       // a provider whose /props 401s falls back to names
       const ev = evidenceOf(m);
@@ -1004,16 +999,10 @@ export default function (pi: ExtensionAPI) {
     return holdersOf(key)[0];
   }
 
-  // who a holder is, in as few characters as still identifies them, which is what one-line refusals need
-  // /rank and status can afford the full address from peerWho
-  function peerShort(r: PeerSession): string {
-    return `${r.hostname || r.ip}${r.label ? ` \u00b7 ${r.label}` : ""}`;
-  }
-
-  function peerWho(r: PeerSession): string {
-    const where = r.hostname || r.ip;
-    const what = r.label || r.cwd || r.sessionId;
-    return `${where} (${r.ip}:${r.port}) — session ${what} claims ${displayClaim(r)}`;
+  // A holder is a short tag of its session id and nothing else. No host, no address, no session name
+  // and no working directory reaches a notice, since the holder may be working on something confidential.
+  function peerTag(r: PeerSession): string {
+    return `peer ${createHash("sha1").update(r.sessionId).digest("hex").slice(0, 4)}`;
   }
 
   // UI
@@ -1114,7 +1103,7 @@ export default function (pi: ExtensionAPI) {
       leaseText(),
       subagentText(),
     ];
-    if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.host} holds it`);
+    if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.tag} holds it`);
     parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
     const waiting = queue.filter((q) => q.status === "queued").length;
     if (waiting || queueActive) parts.push(`queue: ${waiting} waiting${queueActive ? `, ${queueActive} running` : ""}`);
@@ -1197,7 +1186,7 @@ export default function (pi: ExtensionAPI) {
     } else {
       lines.push("Policy, children never run on this session's own box, keep them on the rest of the fleet.");
     }
-    if (parked) lines.push(`This session is parked, ${parked.host} holds ${boxNameOf(parked.key)}, so nothing of ours runs there.`);
+    if (parked) lines.push(`This session is parked, ${parked.tag} holds ${boxNameOf(parked.key)}, so nothing of ours runs there.`);
     lines.push("The cost is reasoning, not tool calls. Opening a file or running a grep here costs nothing, while a child costs a whole model run, so what belongs on the fleet is work that has to think, a long analysis, a draft, a large output that needs judging, a second opinion from another model. Sending out a step that only opens a file is worse than doing it here, and reading a list of files one at a time when eight could go out together is the other way round.");
     const waiting = queue.filter((q) => q.status === "queued").length;
     if (waiting || queueActive) lines.push(`Queue, ${waiting} human task(s) waiting and ${queueActive} running, they start themselves as slots free.`);
@@ -1304,7 +1293,7 @@ export default function (pi: ExtensionAPI) {
     const other = leasedByOther(key);
     if (!other) return;
     if (typeof ctx.ui?.notify !== "function") return;
-    ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)}`, "error");
+    ctx.ui.notify(`${displayKey(key)} is claimed by ${peerTag(other)}`, "error");
     reverting = true;
     try {
       const free = (m: any) => !leasedByOther(modelKey(m));
@@ -1409,7 +1398,7 @@ export default function (pi: ExtensionAPI) {
     try {
       if (rivals.length) {
         ctxRef?.ui.notify(
-          `⚑ ${displayKey(heldKey)} is in use again — re-claiming it from ${peerWho(rivals[0])}. They are now the ones being pushed out: compact, then migrate.`,
+          `⚑ ${displayKey(heldKey)} is in use again — re-claiming it from ${peerTag(rivals[0])}. They are now the ones being pushed out: compact, then migrate.`,
           "warning",
         );
       } else {
@@ -1430,7 +1419,7 @@ export default function (pi: ExtensionAPI) {
     // remember the departure so one claim does not chase us twice
     // only for RE_FLEE_MS, since a holder that auto-released and then re-claimed the same box is a new claim
     fledAt.set(`${key}|${holder.sessionId}`, Date.now());
-    const who = peerWho(holder);
+    const tag = peerTag(holder);
     const { ranked } = migrationTarget(key);
     let migrated = false; // exactly one migration per eviction, watchdog or not
     const finish = (note: string) => {
@@ -1445,7 +1434,7 @@ export default function (pi: ExtensionAPI) {
           parked = undefined; // parked only until there is somewhere to go
           safeNotify(
             ctx,
-            `slice-of-pi: evicted from ${displayKey(key)} by ${who}${note} \u2192 migrated to ${displayKey(modelKey(target))}${migrationWhy(ranked, modelKey(target))}`,
+            `slice-of-pi: evicted from ${displayKey(key)} by ${tag}${note} \u2192 migrated to ${displayKey(modelKey(target))}${migrationWhy(ranked, modelKey(target))}`,
             "info",
           );
           pi.appendEntry(entryType("evict"), { from: key, by: holder.sessionId, to: modelKey(target), note });
@@ -1459,12 +1448,12 @@ export default function (pi: ExtensionAPI) {
 
     const need = compactionNeeded(target);
     ctx.ui.notify(
-      `⚑ ${displayKey(key)} was leased by ${who} — ${need.compact ? "leaving on our terms, compacting first" : "moving as we are, no compaction needed"}${need.note}`,
+      `⚑ ${displayKey(key)} was leased by ${tag} — ${need.compact ? "leaving on our terms, compacting first" : "moving as we are, no compaction needed"}${need.note}`,
       "warning",
     );
     if (need.compact && typeof ctx.compact === "function") {
       const watchdog = setTimeout(() => {
-        safeNotify(ctx, `slice-of-pi: compaction is still queued behind ${who} on that 1-slot server — migrating now; run /compact afterwards if you want it tighter`, "warning");
+        safeNotify(ctx, `slice-of-pi: compaction is still queued behind the holder on that 1-slot server — migrating now; run /compact afterwards if you want it tighter`, "warning");
         finish(" (compaction left queued)");
       }, EVICT_COMPACT_WAIT_MS);
       ctx.compact({
@@ -1543,14 +1532,14 @@ export default function (pi: ExtensionAPI) {
     if (!ctx) return;
     const now = Date.now();
     const stamp = `${key}|${holder.sessionId}`;
-    parked = { key, holderId: holder.sessionId, short: peerShort(holder), host: holder.hostname || holder.ip, since: now };
+    parked = { key, holderId: holder.sessionId, tag: peerTag(holder), since: now };
     fledAt.set(stamp, now);
     if (!parkedNoted.has(stamp)) {
       parkedNoted.set(stamp, now);
       const { ranked } = migrationTarget(key);
       safeNotify(
         ctx,
-        `slice-of-pi: ${displayKey(key)} is leased by ${parked.short} and no box in the fleet is free \u2014 parked here without compacting, nothing of ours runs on it, and this session moves itself as soon as a box frees${blockedWhy(ranked)}`,
+        `slice-of-pi: ${displayKey(key)} is leased by ${parked.tag} and no box in the fleet is free \u2014 parked here without compacting, nothing of ours runs on it, and this session moves itself as soon as a box frees${blockedWhy(ranked)}`,
         "warning",
       );
     }
@@ -1932,7 +1921,7 @@ export default function (pi: ExtensionAPI) {
       }
       // an idle-released peer claim is not a claim, that slot is free
       const claims = [...peers.values()].filter((r) => claimOf(r));
-      lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} (${r.hostname || r.ip})`).join(", ")}` : "claimed by others: none");
+      lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} \u00b7 ${peerTag(r)}`).join(", ")}` : "claimed by others: none");
       lines.push(
         !leasingEnabled || !heldKey
           ? `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`
@@ -1945,7 +1934,7 @@ export default function (pi: ExtensionAPI) {
       lines.push(
       `subagents: ${subagentMode} — ${subagentWhy()}`
       );
-      if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back, nothing is sent while parked`);
+      if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.tag}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back, nothing is sent while parked`);
       lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
       // where a live conversation would land if it moved, fit of window capacity and how close the weights are
       // availability is the gate, so this never suggests a busy box
@@ -2342,7 +2331,7 @@ export default function (pi: ExtensionAPI) {
     leaseExpired = false;
     lastLeaseUseAt = Date.now(); // the window starts now, on the clock peers judge by
     const rivalNote = others.length
-      ? `\nCurrently on it: ${peerWho(others[0])}, they are the ones being pushed out. Their running turn finishes first.`
+      ? `\nCurrently on it: ${peerTag(others[0])}, they are the ones being pushed out. Their running turn finishes first.`
       : "";
     persistFlags();
     ctx.ui.notify(
@@ -2610,7 +2599,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
     const claim = heldKey
       ? leaseExpired
         ? `${displayKey(heldKey)} idle-released \u00b7 lent to others`
-        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` (+${holdersOf(heldKey).map((r) => peerShort(r)).join("; ")})` : ""}`
+        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` (+${holdersOf(heldKey).map((r) => peerTag(r)).join("; ")})` : ""}`
       : "nothing claimed";
     const rank = lastRank
       ? `ranked ${clockOf(lastRank.at)} (${lastRank.trigger}) — best free ${lastRank.best ? rankLine(lastRank.best) : "none"}`
@@ -2624,7 +2613,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         `${subagentText()} — ${subagentWhy()}`,
         ...(parked
           ? [
-              `parked on ${displayKey(parked.key)} — held by ${parked.short}, moves when a box frees`,
+              `parked on ${displayKey(parked.key)} — held by ${parked.tag}, moves when a box frees`,
             ]
           : []),
         rank,
@@ -2677,7 +2666,7 @@ ${r.text}`,
         const key = modelKey(target);
         const other = leasedByOther(key);
         if (other) {
-          ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)} \u2014 take it with /lease set_lease ${args.trim()}`, "error");
+          ctx.ui.notify(`${displayKey(key)} is claimed by ${peerTag(other)} \u2014 take it with /lease set_lease ${args.trim()}`, "error");
           return;
         }
         if (key === (ctx.model ? modelKey(ctx.model) : "")) {
@@ -2729,7 +2718,7 @@ ${r.text}`,
         let suffix = "";
         if (key === cur) suffix = theme.fg("accent", " ← current");
         if (other) {
-          items.push(theme.fg("error", `${label} — claimed by ${peerShort(other)}${suffix}`));
+          items.push(theme.fg("error", `${label} — claimed by ${peerTag(other)}${suffix}`));
         } else if (leasingEnabled && heldKey === key) {
           items.push(theme.fg("success", `⚑ ${label} — claimed by you`));
         } else if (slot?.state === "busy") {
@@ -2748,7 +2737,7 @@ ${r.text}`,
       const key = modelKey(m);
       const other = leasedByOther(key);
       if (other) {
-        ctx.ui.notify(`${displayKey(key)} is claimed by ${peerShort(other)}`, "error");
+        ctx.ui.notify(`${displayKey(key)} is claimed by ${peerTag(other)}`, "error");
         return;
       }
       // twins share one lease key, so if we claim this box by either address, picking the representative keeps our canonical heldKey untouched
@@ -2811,7 +2800,7 @@ ${r.text}`,
       }
       const claims = [...peers.values()].filter((r) => claimOf(r));
       lines.push(claims.length ? `claims (${claims.length}):` : "claims: none");
-      for (const r of claims) lines.push(`  ${displayClaim(r)}  ←  ${peerWho(r)}`);
+      for (const r of claims) lines.push(`  ${displayClaim(r)}  ←  ${peerTag(r)}`);
       if (leasingEnabled && heldKey) lines.push(leaseExpired ? `  you idle-released ${displayKey(heldKey)} (free until you use it again)` : `  you claim ${displayKey(heldKey)}`);
       lines.push("");
       lines.push(`ranking${text ? ` for "${text}"` : ""} \u2192 task class "${klass}":`);
@@ -2955,7 +2944,7 @@ ${r.text}`,
     if (!text.trim() && !event?.images?.length) return { action: "continue" };
     if (text.startsWith("/")) return { action: "continue" };
     ctx.ui.notify(
-      `slice-of-pi: prompt held back, ${parked.host} holds ${displayKey(parked.key)} and this session has no box of its own, so nothing was sent. Nothing is sent while parked, /models picks a box and /rank shows who holds what`,
+      `slice-of-pi: prompt held back, ${parked.tag} holds ${displayKey(parked.key)} and this session has no box of its own, so nothing was sent. Nothing is sent while parked, /models picks a box and /rank shows who holds what`,
       "warning",
     );
     return { action: "handled" };

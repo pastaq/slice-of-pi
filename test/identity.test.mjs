@@ -383,7 +383,11 @@ const sent = [];
   const evictMsgs = notes.slice(evictFrom).join(" | ");
   assert.equal(compacted, 1, "the evicted session compacts before switching models");
   assert.match(compactInstructions, /survives a switch to a different model/, "compaction is told WHY (it must survive the move)");
-  assert.match(evictMsgs, /elsewhere/, `the holder is named: ${evictMsgs}`);
+  // the holder is named by a tag of its session id, its host, session name and working directory stay off the screen
+  assert.match(evictMsgs, /evicted from lan_box\/alpha\.m by peer [0-9a-f]{4}/, `the holder is named by tag: ${evictMsgs}`);
+  for (const secret of ["elsewhere", "thief session", "/tmp", "pi-thief-4242"]) {
+    assert.ok(!evictMsgs.includes(secret), `the holder's own details must not reach the notice, found ${secret}: ${evictMsgs}`);
+  }
   assert.match(evictMsgs, /evicted from lan_box\/alpha\.m/, "the move is reported in names");
   assert.match(evictMsgs, /migrated to other_box\/alpha\.m/, `next-best free server picked: ${evictMsgs}`);
   assert.equal(ctx.model.provider, "other_box", `we are off the stolen model, on ${ctx.model.provider}`);
@@ -469,7 +473,8 @@ const sent = [];
   const refused = notes.slice(pickFrom).join(" | ");
   assert.match(refused, /other_box\/alpha\.m is claimed by/, `a claimed name is refused: ${refused}`);
   assert.ok((refused.split(" | ").find((n) => n.includes("is claimed by")) ?? "").length <= 140, `the refusal stays short: ${refused}`);
-  assert.match(refused, /thief session|elsewhere/, "and the holder is named");
+  assert.match(refused, /is claimed by peer [0-9a-f]{4}/, "and the holder is named by tag");
+  assert.ok(!/thief session|elsewhere/.test(refused), `and no host or session name of theirs reaches the screen: ${refused}`);
   assert.match(refused, /\/lease set_lease other_box\/alpha\.m/, "and it says how to take the box over");
   assert.equal(ctx.model.provider, "lan_box", "a refused pick does not move the session");
   thiefRec.leasing = null;

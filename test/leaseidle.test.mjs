@@ -164,8 +164,9 @@ async function main() {
   assert.equal(compacted, 0, "we do not flee a box nothing of ours is running on");
   assert.equal(ctx.model.provider, "lan_box", "we stay put on the model we lent out");
   const st = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
-  assert.match(st.content[0].text, /claimed by others: lan_box\/alpha\.m \(elsewhere\)/, "their live claim on our released box is visible to us");
-  assert.match(st.content[0].text, /EXCLUDED: claimed by elsewhere/, "and that slot is excluded as a subagent target while they hold it");
+  assert.match(st.content[0].text, /claimed by others: lan_box\/alpha\.m \u00b7 peer [0-9a-f]{4}/, "their live claim on our released box is visible to us, by tag");
+  assert.match(st.content[0].text, /EXCLUDED: claimed by peer [0-9a-f]{4}/, "and that slot is excluded as a subagent target while they hold it");
+  assert.ok(!/elsewhere|thief/.test(st.content[0].text), "and no host or session name of theirs reaches the screen");
   assert.match(st.content[0].text, /idle-released lan_box\/alpha\.m/, "and our own released lease is not reported as a claim");
 
   // using it again re-claims it
@@ -176,7 +177,8 @@ async function main() {
   assert.equal(c.leasing, key, "using the box takes the claim back");
   assert.equal(c.leaseExpired, false, "and it is exclusive again");
   const reclaimMsg = since(n3);
-  assert.match(reclaimMsg, /re-claiming it from elsewhere/, `re-claim names the holder being pushed out: ${reclaimMsg}`);
+  assert.match(reclaimMsg, /re-claiming it from peer [0-9a-f]{4}/, `re-claim names the holder being pushed out by tag: ${reclaimMsg}`);
+  assert.ok(!/elsewhere|thief/.test(reclaimMsg), `and no host or session name of theirs reaches the screen: ${reclaimMsg}`);
   assert.match(reclaimMsg, /compact, then migrate/, "and states what happens to them — eviction, same as any other claim");
   assert.equal(ctx.model.provider, "lan_box", "we keep the box; they are the ones who move");
 
@@ -185,8 +187,9 @@ async function main() {
   await commands.lease.handler("set_lease off", ctx);
   const n4 = notes.length;
   await commands.lease.handler("set_lease on", ctx); // freshly claimed, over their claim
-  assert.match(since(n4), /Currently on it: elsewhere/, "claiming over a rival names who is on it instead of refusing");
+  assert.match(since(n4), /Currently on it: peer [0-9a-f]{4}/, "claiming over a rival names who is on it by tag instead of refusing");
   assert.match(since(n4), /being pushed out/, "and says who moves");
+  assert.ok(!/elsewhere|thief/.test(since(n4)), `and no host or session name of theirs reaches the screen: ${since(n4)}`);
   assert.equal((await read()).leasing, key, "and the claim is ours again");
   await commands.lease.handler("autolease off", ctx);
   assert.match(since(n4), /auto-release off/, "the human can turn the policy off per session");

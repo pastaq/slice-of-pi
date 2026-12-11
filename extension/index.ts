@@ -2562,8 +2562,9 @@ export default function (pi: ExtensionAPI) {
           4,
           getSettingsListTheme(),
           async (id: string, newValue: string) => {
-            const on = newValue === "enabled";
             if (id === "lease") {
+              // the lease row spells its values enabled and disabled, the flag rows spell them on and off
+              const on = newValue === "enabled";
               // unreachable from here, the row has no values, so this cannot fire
               if (!leaseable) return;
               const r = await setLeaseFor(ctx, on);
@@ -2575,7 +2576,7 @@ export default function (pi: ExtensionAPI) {
             } else if (id === "subagents") {
               setSubagentModeFor(ctx, newValue as SubagentMode);
             } else if (id === "autolease") {
-              setAutoReleaseFor(ctx, on);
+              setAutoReleaseFor(ctx, newValue === "on");
             } else if (id === "idle") {
               setLeaseIdleFor(ctx, Number(newValue.replace(/[^0-9.]/g, "")));
             }

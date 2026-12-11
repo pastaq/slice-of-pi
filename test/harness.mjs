@@ -17,3 +17,9 @@ export function foreignAnnounce(port, rec) {
   });
 }
 
+
+// one seam for reading this session's own announce record, so a wire change is one test edit
+export const leaseUrl = (port) => `http://127.0.0.1:${port}/lease`;
+export async function readLease(port) {
+  return await (await fetch(leaseUrl(port))).json();
+}

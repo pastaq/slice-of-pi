@@ -10,7 +10,7 @@ import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { fingerprintProps } from "../extension/scoring.ts";
-import { foreignAnnounce, sleep } from "./harness.mjs";
+import { foreignAnnounce, readLease, sleep } from "./harness.mjs";
 
 const serverId = (props) => `srv-${createHash("sha1").update(fingerprintProps(props)).digest("hex").slice(0, 10)}`;
 
@@ -128,7 +128,7 @@ async function main() {
   for (const fn of handlers["session_start"] ?? []) await fn({ reason: "startup" }, ctx);
   await sleep(2500); // identity + slots populated
 
-  const announce = () => fetch(`http://127.0.0.1:${process.env.SLICE_OF_PI_PORT}/lease`).then((r) => r.json());
+  const announce = () => readLease(Number(process.env.SLICE_OF_PI_PORT));
 
   // where a claim is announced from, one port reused
   // peers sweep the announce range and stop at the first refused port since ports bind in order, so a hole would hide the next holder

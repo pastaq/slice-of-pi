@@ -7,7 +7,7 @@ import http from "node:http";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { claimSigOf, claimSigned, fingerprintProps } from "../extension/scoring.ts";
-import { foreignAnnounce, sleep } from "./harness.mjs";
+import { foreignAnnounce, readLease, sleep } from "./harness.mjs";
 
 // an invented key, this is the suite that proves a claim has to be signed to move anything
 const FLEET_KEY = "test-fleet-key";
@@ -129,7 +129,7 @@ const sent = [];
   await commands.rank.handler("", ctx);
 
   const announcePort = Number(process.env.SLICE_OF_PI_PORT);
-  const announce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const announce = await readLease(announcePort);
 
   // the announce publishes which build this session runs, so a mixed fleet is visible to peers
   // diagnosable without any registry
@@ -167,7 +167,7 @@ const sent = [];
   await commands.lease.handler("set_lease off", ctx);
   await commands.lease.handler("set_lease on", ctx);
   await sleep(1500);
-  const announce2 = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const announce2 = await readLease(announcePort);
   assert.equal(announce2.leasing, announce.leasing, "LAN address and tailnet address of one server share one lease key");
   assert.ok(announce2.claimSig, "a claim we hold carries a signature");
   assert.equal(claimSigOf(FLEET_KEY, announce2), announce2.claimSig, "and it is signed over what the record itself publishes");
@@ -223,7 +223,7 @@ const sent = [];
   assert.equal(blocked.isError, true, "this session's own box is refused while the setting is remote");
   assert.match(blocked.content[0].text, /Subagents is remote/, "the refusal says which rule applied, got: " + blocked.content[0].text);
   assert.match(blocked.content[0].text, /user sets Subagents/, "and points at who owns the decision");
-  assert.equal(Number((await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json()).subagents), 0, "nothing was tasked");
+  assert.equal(Number((await readLease(announcePort)).subagents), 0, "nothing was tasked");
 
   // off means no delegation at all, both tools answer one terse line and work stays local
   await commands.lease.handler("subagents off", ctx);
@@ -265,7 +265,7 @@ const sent = [];
   assert.ok(dispatched.details?.jobId, "the call reports the job it started");
   assert.equal(dispatched.details?.detached, true, "and says the child is detached");
   // the announce record is rebuilt on the poll tick, so read it once the child shows up
-  const readAnnounce = async () => await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const readAnnounce = () => readLease(announcePort);
   const deadline = Date.now() + 12000;
   let during = await readAnnounce();
   while (!(Number(during.subagents) >= 1) && Date.now() < deadline) {
@@ -283,7 +283,7 @@ const sent = [];
   assert.match(sent.at(-1).content, /child done/, "the child's output came back on its own");
   const jobs = await tools.fleet_results.execute("t", {}, undefined, undefined, ctx);
   assert.match(jobs.content[0].text, /lan_box\//, "fleet_results names the box the child ran on, got " + jobs.content[0].text);
-  const after = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const after = await readLease(announcePort);
   assert.equal(Number(after.subagents), 0, "child count released when the child exits");
   assert.deepEqual(after.childSids ?? [], [], "no stale child ids left published");
   // the ownslot alias is gone, subagents is the only spelling, and a stale alias must not silently work
@@ -310,7 +310,7 @@ const sent = [];
   await commands.lease.handler("set_lease on", ctx);
   const gateMsg = notes.slice(gateFrom).join(" | ");
   assert.match(gateMsg, /Unable to lease anthropic\/claude-x — .* is not one of our machines/, `a cloud model must not be claimable: ${gateMsg}`);
-  const gateAnnounce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const gateAnnounce = await readLease(announcePort);
   assert.equal(gateAnnounce.leasing, null, "a refused lease is not announced to the tailnet");
   assert.equal(ctx.model.provider, "anthropic", "refusing the lease does not move us off our model");
 
@@ -323,7 +323,7 @@ const sent = [];
     const armFrom = notes.length;
     await commands.lease.handler("set_lease on", ctx);
     assert.match(notes.slice(armFrom).join(" | "), /now exclusively yours/, "armed on the local box");
-    const fetchAnnounce = () => fetch(`http://127.0.0.1:${announcePort}/lease`).then((r) => r.json());
+    const fetchAnnounce = () => readLease(announcePort);
     const heldKey = (await fetchAnnounce()).leasing;
     assert.ok(heldKey && heldKey.endsWith("/alpha.m"), `the claim is published: ${heldKey}`);
     const heldStatusFrom = notes.length;
@@ -427,7 +427,7 @@ const sent = [];
   assert.match(evictMsgs, /evicted from lan_box\/alpha\.m/, "the move is reported in names");
   assert.match(evictMsgs, /migrated to other_box\/alpha\.m/, `next-best free server picked: ${evictMsgs}`);
   assert.equal(ctx.model.provider, "other_box", `we are off the stolen model, on ${ctx.model.provider}`);
-  const postAnnounce = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const postAnnounce = await readLease(announcePort);
   assert.equal(postAnnounce.leasing, null, "an eviction does not quietly claim the new model for us");
   await sleep(2500);
   assert.equal(compacted, 1, "the same claim never triggers a second eviction");
@@ -451,7 +451,7 @@ const sent = [];
   ctx.model = models[0];
   await commands.lease.handler("set_lease on other_box/alpha.m", ctx);
   assert.equal(ctx.model.provider, "other_box", "the session moved onto the named model");
-  const byName = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const byName = await readLease(announcePort);
   assert.match(byName.leasing, /\/alpha\.m$/, `claim announced for the named model: ${byName.leasing}`);
   const nameStatus = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
   assert.match(nameStatus.content[0].text, /this session claims other_box\/alpha\.m/, "and it is reported by name");

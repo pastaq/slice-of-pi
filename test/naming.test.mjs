@@ -8,6 +8,7 @@ import http from "node:http";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { readLease } from "./harness.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ROOT = new URL("..", import.meta.url).pathname;
@@ -113,10 +114,7 @@ entriesToRead = [{ type: "custom", customType: `${PKG_ID}-lease`, data: { enable
 for (const fn of handlers["session_start"] ?? []) await fn({ reason: "resume" }, ctx);
 await sleep(2200);
 
-const announce = async () => {
-  const r = await fetch(`http://127.0.0.1:${ONLY_PORT}/lease`);
-  return r.json();
-};
+const announce = () => readLease(ONLY_PORT);
 const ann = await announce();
 assert.equal(ann.pid, process.pid, "the announce answers on the port set by the one env spelling");
 assert.match(ann.sessionId, new RegExp(`pi-.+-${process.pid}$`), "the announce identifies this process, which is how peers exclude themselves");

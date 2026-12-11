@@ -159,7 +159,7 @@ cannot be unstored, only rewritten.
 | `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, and the three tools |
 | `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
-| `test/` | eight suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers |
+| `test/` | eight suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
 
 ## Commands
 

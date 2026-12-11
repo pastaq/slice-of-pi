@@ -4,6 +4,36 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.4.0] - 2026-12-11
+
+### Features
+
+- bound the wait for a child and count the queue honestly
+- make a peer claim provable with a fleet key
+
+### Bug fixes
+
+- measure context size with pi's own usage math
+- keep a batch box reserved while its child still runs
+- keep poll ticks from running on top of each other
+- bound the claim name a peer publishes
+- unref the compaction watchdog
+- drop a dead quant alternative
+- round an idle window tie up
+- keep model size in migration fit
+- bound the child job list and what a child can stream
+- cap every fleet response we read
+- bound every fleet config number
+- autocompact when switching models if context doesnt fit
+
+### Chores
+
+- prove queued work avoids a child's busy box
+- read the announce record through one test seam
+- stop exporting what has no consumer
+- prove a claim has to be signed to move anything
+- typecheck the extension
+
 ## [0.3.1] - 2026-12-11
 
 ### Bug fixes

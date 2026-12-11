@@ -242,6 +242,24 @@ async function main() {
   await commands.lease.handler("autolease on", ctx);
   assert.match(since(n5), /auto-release on · 15 min idle/, "and turning it back on states the window");
 
+  // one poll pass at a time, a port that answers late must not start a second pass on top of the first
+  // the loopback sweep covers base..base+9 with a 900 ms probe timeout, so this port stalls every pass it is hit on
+  const slowPort = Number(process.env.SLICE_OF_PI_PORT) + 2; // right after the thief announcer, the local sweep stops at the first refused port
+  let slowHits = 0;
+  const slowPeer = http.createServer((_q, res) => {
+    slowHits++;
+    setTimeout(() => {
+      if (res.destroyed || res.writableEnded) return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"nope":1}');
+    }, 1200);
+  });
+  await new Promise((r) => slowPeer.listen(slowPort, "127.0.0.1", r));
+  await sleep(3000);
+  slowPeer.close();
+  assert.ok(slowHits >= 1, `the slow port sits inside the loopback sweep, got ${slowHits} hits`);
+  assert.ok(slowHits <= 4, `a pass in flight blocks the next instead of firing every 400 ms, got ${slowHits} hits in 3 s`);
+
   thief.close();
   box.srv.close();
   console.log("leaseidle.test.mjs: all assertions passed (idle-release, peer-side bypass, re-claim, hold-forever)");

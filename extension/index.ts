@@ -1316,23 +1316,33 @@ export default function (pi: ExtensionAPI) {
     renderWidget();
   }
 
-  async function tick() {
-    try {
-      await refreshIdentity();
-      const back = await pollSlots();
-      await pollPeers();
-      renderWidget();
-      enforceClaimScope(); // a resumed claim is checked once against what the box really is
-      checkLeaseIdle(); // an unused lease gives the box back, using it again takes it back
-      checkEviction(); // a claim may have appeared on the model we are using
-      checkPark(); // a parked session retries for a landing spot without touching its context
-      pumpQueue(); // queued human work starts itself the moment a slot is free
-      // a box coming back is the only event that changes the ranking on its own, so re-rank and say so
-      if (back.length) await refreshRank(`${back.join(", ")} came back online`);
-    } catch (e) {
-      // a stale ctx retires the loop quietly, while transient fetch or exec failures are tolerated and retried next tick
-      if (isStaleCtxError(e)) stopLoop();
-    }
+  let inFlight: Promise<void> | undefined;
+
+  // one pass at a time, a slow probe outlives the poll interval and two passes would reconcile the same maps
+  // an overlapping caller waits for the pass in flight instead of starting a second one
+  async function tick(): Promise<void> {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      try {
+        await refreshIdentity();
+        const back = await pollSlots();
+        await pollPeers();
+        renderWidget();
+        enforceClaimScope(); // a resumed claim is checked once against what the box really is
+        checkLeaseIdle(); // an unused lease gives the box back, using it again takes it back
+        checkEviction(); // a claim may have appeared on the model we are using
+        checkPark(); // a parked session retries for a landing spot without touching its context
+        pumpQueue(); // queued human work starts itself the moment a slot is free
+        // a box coming back is the only event that changes the ranking on its own, so re-rank and say so
+        if (back.length) await refreshRank(`${back.join(", ")} came back online`);
+      } catch (e) {
+        // a stale ctx retires the loop quietly, while transient fetch or exec failures are tolerated and retried next tick
+        if (isStaleCtxError(e)) stopLoop();
+      }
+    })().finally(() => {
+      inFlight = undefined;
+    });
+    return inFlight;
   }
 
   // the ranking is recomputed when it really changes, at session start and when a server comes back, and cached for /lease status

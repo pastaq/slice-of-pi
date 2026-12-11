@@ -231,10 +231,10 @@ async function main() {
   assert.ok(dispatched.every((d) => d.jobId), "every dispatch reports a job id");
   assert.equal(new Set(dispatched.map((d) => `${d.provider}/${d.model}`)).size, dispatched.length, "each child got its own box");
   assert.match(batch.content[0].text, /dispatched/, "it says the work went out rather than finished");
-  const beforeFollow = sent.length;
-  const untilBatch = Date.now() + 24000;
-  while (sent.length < beforeFollow + dispatched.length && Date.now() < untilBatch) await sleep(400);
-  assert.ok(sent.length >= beforeFollow + dispatched.length, "the children report themselves as follow-ups");
+  const followUpAt = sent.length + dispatched.length;
+  const followDeadline = Date.now() + 24000;
+  while (sent.length < followUpAt && Date.now() < followDeadline) await sleep(400);
+  assert.ok(sent.length >= followUpAt, `the ${dispatched.length} children report themselves as follow-ups`);
   assert.match(sent.at(-1).customType ?? "", /fleet-child-result/, "and the follow-ups carry child results");
 
   // wait true brings the answers back inside the call, which is what wait is for

@@ -234,10 +234,10 @@ export default function (pi: ExtensionAPI) {
   const QUEUE_CAP = 20;
 
   let leasingEnabled = false; // lease flag from /lease, persisted per session
-  // where this session's children may run, the same three words as the /lease row and /lease status
-  type SubagentMode = "remote" | "local" | "off";
-  let subagentMode: SubagentMode = "remote";
-  // a session entry written before the tri-state existed carries no valid answer, so it starts off
+  // where this session's children may run, one list drives the /lease row, the status line and the parser
+  const SUBAGENT_MODES = ["remote", "local", "off"] as const;
+  type SubagentMode = (typeof SUBAGENT_MODES)[number];
+  let subagentMode: SubagentMode = "remote"; // an entry from before the tri-state starts off, see session_start
   let legacySubagents = false;
   let heldKey: string | undefined; // key we claim while leasingEnabled
   let heldProvider: string | undefined; // provider name we claim through, for fingerprint publishing
@@ -1134,7 +1134,18 @@ export default function (pi: ExtensionAPI) {
 
   // the key this session stands on, a llama.cpp server holds one model at a time
   function ownModelKey(): string {
-    return ctxRef?.model ? modelKey(ctxRef.model) : leasingEnabled ? heldKey ?? "" : "";
+    if (ctxRef?.model) return modelKey(ctxRef.model);
+    return leasingEnabled ? heldKey ?? "" : "";
+  }
+
+  // every name that reaches the server behind a candidate key: id, address name, provider aliases, model name
+  function namesForServerKey(key: string): string[] {
+    const cut = key.indexOf("/");
+    const id = cut > 0 ? key.slice(0, cut) : key;
+    const out = [id, nameById.get(id) ?? id];
+    for (const [prov, pid] of idByProvider) if (pid === id) out.push(prov);
+    for (const m of fleetModels()) if (modelKey(m) === key && m.name) out.push(m.name);
+    return out.map((s) => String(s).toLowerCase());
   }
 
   // remote excludes this box, local offers nothing but this box, off has no candidates at all
@@ -1670,12 +1681,7 @@ export default function (pi: ExtensionAPI) {
   function pinNamesOwnBox(pin: string): boolean {
     const own = ownModelKey();
     if (!own || !pin) return false;
-    const want = pin.toLowerCase();
-    const id = own.slice(0, own.indexOf("/") > 0 ? own.indexOf("/") : own.length);
-    const names = [id, nameById.get(id) ?? id];
-    for (const [prov, pid] of idByProvider) if (pid === id) names.push(prov);
-    for (const m of fleetModels()) if (modelKey(m) === own && m.name) names.push(m.name);
-    return names.some((n) => String(n).toLowerCase().includes(want));
+    return namesForServerKey(own).some((n) => n.includes(pin.toLowerCase()));
   }
 
   // why nothing was usable, in the words of the setting that excluded it
@@ -1696,14 +1702,7 @@ export default function (pi: ExtensionAPI) {
       // a pin is a human name like gpu-a or gpu-a_vpn, while candidate keys carry the content-hash server id
       // match every address name that folds into the candidate's server, so either spelling finds the one entry
       const want = pin.toLowerCase();
-      const namesFor = (key: string): string[] => {
-        const id = key.slice(0, key.indexOf("/") > 0 ? key.indexOf("/") : key.length);
-        const out = [id, nameById.get(id) ?? id];
-        for (const [prov, pid] of idByProvider) if (pid === id) out.push(prov);
-        for (const m of fleetModels()) if (modelKey(m) === key && m.name) out.push(m.name);
-        return out.map((s) => String(s).toLowerCase());
-      };
-      cands = cands.filter((c) => namesFor(c.key).some((n) => n.includes(want)));
+      cands = cands.filter((c) => namesForServerKey(c.key).some((n) => n.includes(want)));
     }
     const ranked = rankCandidates(cands, taskClass);
     const chosen = ranked.find((c) => !c.exclude && !reservedKeys.has(c.key));
@@ -1802,6 +1801,14 @@ export default function (pi: ExtensionAPI) {
     return { job, done };
   }
 
+  // hand a child to the extension rather than to the turn, so the call can return while it runs
+  function detachChild(job: ChildJob, done: Promise<{ text: string; code: number | null }>): void {
+    job.detached = true;
+    done
+      .then((r) => deliverChild(job, r))
+      .catch(() => {});
+  }
+
   // a child nobody waited for reports itself into the conversation, the same path the human queue uses
   function deliverChild(job: ChildJob, r: { text: string; code: number | null }): void {
     pi.sendMessage({
@@ -1848,8 +1855,9 @@ export default function (pi: ExtensionAPI) {
 
   // what a human or the model wants to know, which children are running and what finished unattended
   function jobLines(): string[] {
-    const live = [...childJobs.values()].filter((j) => j.status === "running");
-    const doneJobs = [...childJobs.values()].filter((j) => j.status === "done").slice(-8).reverse();
+    const all = [...childJobs.values()];
+    const live = all.filter((j) => j.status === "running");
+    const doneJobs = all.filter((j) => j.status === "done").slice(-8).reverse();
     const lines: string[] = [];
     lines.push(live.length ? `running (${live.length}):` : "running: none");
     for (const j of live)
@@ -1977,7 +1985,7 @@ export default function (pi: ExtensionAPI) {
       "If nothing is idle, say the fleet is busy and do the work yourself, the Subagents row is a human setting and you do not change it.",
     ],
     parameters: subagentSchema,
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       const cls: TaskClass = params.task_class && params.task_class !== "auto" ? (params.task_class as TaskClass) : classifyTaskText(params.task);
       if (subagentMode === "off") {
@@ -2002,7 +2010,6 @@ export default function (pi: ExtensionAPI) {
       const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-${childKeys.size + 1}`;
       const own = chosen ? chosen.key === ownModelKey() : false;
       if (own && params.wait === true) {
-        reservedKeys.delete(chosen?.key ?? "");
         return {
           isError: true,
           content: [
@@ -2017,10 +2024,7 @@ export default function (pi: ExtensionAPI) {
       try {
         const { job, done } = startChild(model, params.task, params.cwd || ctx.cwd, cls, childSid, onUpdate);
         if (params.wait !== true) {
-          job.detached = true;
-          done
-            .then((r) => deliverChild(job, r))
-            .catch(() => {});
+          detachChild(job, done);
           renderWidget();
           return {
             isError: false,
@@ -2075,7 +2079,7 @@ export default function (pi: ExtensionAPI) {
       "Synthesize the results yourself and say which parts came from a child rather than from your own reading.",
     ],
     parameters: batchSchema,
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       if (subagentMode === "off") {
         return {
@@ -2110,10 +2114,7 @@ export default function (pi: ExtensionAPI) {
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
         const { job, done } = startChild(m, q.task, q.cwd || ctx.cwd, cls, childSid);
         if (params.wait !== true) {
-          job.detached = true;
-          done
-            .then((r) => deliverChild(job, r))
-            .catch(() => {});
+          detachChild(job, done);
           return { m, cls, code: null, out: "", err: false, job };
         }
         try {
@@ -2378,12 +2379,11 @@ export default function (pi: ExtensionAPI) {
 
   // the subagents row in words, remote, local or off, and no ownslot alias to remember
   function subagentModeFrom(arg: string, current: SubagentMode): SubagentMode {
-    if (arg === "remote" || arg === "local" || arg === "off") return arg;
-    return nextMode(current);
+    return SUBAGENT_MODES.includes(arg as SubagentMode) ? (arg as SubagentMode) : nextMode(current);
   }
 
   function nextMode(current: SubagentMode): SubagentMode {
-    return current === "remote" ? "local" : current === "local" ? "off" : "remote";
+    return SUBAGENT_MODES[(SUBAGENT_MODES.indexOf(current) + 1) % SUBAGENT_MODES.length];
   }
 
   // every /lease flag takes the same argument shape, on, off, or bare to toggle

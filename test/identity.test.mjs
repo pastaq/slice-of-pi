@@ -206,12 +206,15 @@ const sent = [];
 
   // off means no delegation at all, both tools answer one terse line and work stays local
   await commands.lease.handler("subagents off", ctx);
-  const offSub = await tools.fleet_subagent.execute("t", { task: "dig around" }, undefined, undefined, ctx);
-  assert.equal(offSub.isError, true, "fleet_subagent refuses while Subagents is off");
-  assert.match(offSub.content[0].text, /delegation is off in this session/, "and says why, got: " + offSub.content[0].text);
-  const offBatch = await tools.fleet_batch.execute("t", { tasks: [{ task: "one" }, { task: "two" }] }, undefined, undefined, ctx);
-  assert.equal(offBatch.isError, true, "fleet_batch refuses too");
-  assert.match(offBatch.content[0].text, /delegation is off in this session/, "and the batch says the same thing");
+  const bothTools = [
+    ["fleet_subagent", () => tools.fleet_subagent.execute("t", { task: "dig around" }, undefined, undefined, ctx)],
+    ["fleet_batch", () => tools.fleet_batch.execute("t", { tasks: [{ task: "one" }, { task: "two" }] }, undefined, undefined, ctx)],
+  ];
+  for (const [name, call] of bothTools) {
+    const refused = await call();
+    assert.equal(refused.isError, true, `${name} refuses while Subagents is off`);
+    assert.match(refused.content[0].text, /delegation is off in this session/, `${name} says the setting is the user's, got: ${refused.content[0].text}`);
+  }
   await commands.lease.handler("subagents local", ctx); // local means this box only, which is what the cases below need
 
   // enable it the way a human would, the /lease menu is TUI-only and this is the same flag
@@ -241,19 +244,20 @@ const sent = [];
   assert.ok(dispatched.details?.jobId, "the call reports the job it started");
   assert.equal(dispatched.details?.detached, true, "and says the child is detached");
   // the announce record is rebuilt on the poll tick, so read it once the child shows up
-  let during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
-  const untilChild = Date.now() + 12000;
-  while (!(Number(during.subagents) >= 1) && Date.now() < untilChild) {
+  const readAnnounce = async () => await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const deadline = Date.now() + 12000;
+  let during = await readAnnounce();
+  while (!(Number(during.subagents) >= 1) && Date.now() < deadline) {
     await sleep(400);
-    during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+    during = await readAnnounce();
   }
   assert.ok(Number(during.subagents) >= 1, `announcement reports the running child (subagents=${during.subagents})`);
   assert.ok(Array.isArray(during.childSids) && during.childSids.length >= 1, `child session id published so peers attribute its work to us, got ${JSON.stringify(during.childSids)}`);
   assert.match(during.childSids[0], /^pi-.*-child-/, "child id carries our lineage (own session id + child marker)");
-  const sentBefore = sent.length;
-  const until = Date.now() + 20000;
-  while (sent.length < sentBefore + 1 && Date.now() < until) await sleep(400);
-  assert.ok(sent.length >= sentBefore + 1, "the finished child arrives as a follow-up");
+  const followUpAt = sent.length + 1;
+  const followDeadline = Date.now() + 20000;
+  while (sent.length < followUpAt && Date.now() < followDeadline) await sleep(400);
+  assert.ok(sent.length >= followUpAt, "the finished child arrives as a follow-up");
   assert.match(sent.at(-1).customType ?? "", /fleet-child-result/, "the follow-up carries the child result type");
   assert.match(sent.at(-1).content, /child done/, "the child's output came back on its own");
   const jobs = await tools.fleet_results.execute("t", {}, undefined, undefined, ctx);

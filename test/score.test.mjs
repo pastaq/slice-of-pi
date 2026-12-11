@@ -2,7 +2,6 @@
 // run with node --experimental-strip-types test/score.test.mjs
 import assert from "node:assert/strict";
 import {
-  canonicalKeyOf,
   canonicalOf,
   classifyTaskText,
   dedupeFleet,
@@ -193,8 +192,6 @@ assert.equal(dup.get("two"), "one", "same host:port → same server");
 
 // lease keys ride the live grouping, so both addresses claim the same slot
 assert.equal(canonicalOf("desk1_vpn", group), "desk1");
-assert.equal(canonicalKeyOf("desk1_vpn/model-alpha", group), "desk1/model-alpha", "lease key folds by live identity");
-assert.equal(canonicalKeyOf("", group), "", "empty stays empty");
 assert.equal(canonicalOf("brand-new-provider", group), "brand-new-provider", "unknown provider is its own identity (fail-open)");
 assert.ok(KIND_RANK.lan < KIND_RANK.tailnet, "LAN preferred over tailnet as connection order");
 assert.equal(hostKind("192.168.99.12"), "lan");

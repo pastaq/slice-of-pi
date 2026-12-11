@@ -7,7 +7,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 export type TaskClass = "reasoning" | "code" | "research" | "writing" | "light";
 
-export const TASK_CLASSES: TaskClass[] = ["reasoning", "code", "research", "writing", "light"];
+const TASK_CLASSES: TaskClass[] = ["reasoning", "code", "research", "writing", "light"];
 
 // quality of the quant, 0..10, checked in order, first match wins
 const QUALITY_BY_QUANT: Array<[RegExp, number]> = [
@@ -201,12 +201,12 @@ export function parseModelProfile(idOrName: string): ModelProfile {
   return { quality: clamp(quality, 0, 10), speedEst, sizeB, activeB };
 }
 
-export function tpsToScore(tps: number): number {
+function tpsToScore(tps: number): number {
   // decode tokens per second on a log scale, 2 gives 0, about 4 gives 5, about 16 gives 10, clamped
   return clamp(2 + 3 * Math.log2(Math.max(tps, 0.1) / 2), 0, 10);
 }
 
-export function prefillToScore(tps: number): number {
+function prefillToScore(tps: number): number {
   // prefill tokens per second is what pi pays on every tool-heavy turn, 50 gives about 2, 200 about 8, 400 plus gives 10
   // llama.cpp builds without /metrics still expose prefill progress through n_prompt_tokens_processed in /slots
   return clamp(2 + 3 * Math.log2(Math.max(tps, 1) / 50), 0, 10);
@@ -360,16 +360,9 @@ export function canonicalOf(provider: string, group: Map<string, string>): strin
   return group.get(provider) ?? provider;
 }
 
-// fold the provider part of a provider/model lease key through the live map
-export function canonicalKeyOf(key: string, group: Map<string, string>): string {
-  if (!key) return key;
-  const i = key.indexOf("/");
-  return i < 0 ? canonicalOf(key, group) : `${canonicalOf(key.slice(0, i), group)}/${key.slice(i + 1)}`;
-}
-
 // representativeness of one model entry inside its canonical group, lower is better
 // the variant we poll successfully wins, else the most local address
-export function variantScore(m: { provider: string; baseUrl?: string }, via?: string): number {
+function variantScore(m: { provider: string; baseUrl?: string }, via?: string): number {
   let k = KIND_RANK.remote;
   try {
     k = KIND_RANK[hostKind(new URL(m.baseUrl ?? "").hostname)];
@@ -447,7 +440,7 @@ export interface RankedCandidate extends Candidate {
 }
 
 // fit weights for landing a live conversation on another box
-export const FIT_WEIGHTS = { quality: 0.3, sameness: 0.25, capacity: 0.27, speed: 0.1, locality: 0.08 };
+const FIT_WEIGHTS = { quality: 0.3, sameness: 0.25, capacity: 0.27, speed: 0.1, locality: 0.08 };
 
 export function fitScore(
   p: ModelProfile,
@@ -540,7 +533,7 @@ export function rankForFit(candidates: Candidate[], taskClass: TaskClass = "code
 // usable before excluded, then score, then deterministically more context, then closer, then name
 // without the tie-breaks equal scores fall back to registry order, which is alphabetical
 // that is how a 32k box once won a migration against a 262k one identical apart from its window
-export function compareRanked(a: RankedCandidate, b: RankedCandidate): number {
+function compareRanked(a: RankedCandidate, b: RankedCandidate): number {
   return (
     (a.exclude ? 1 : 0) - (b.exclude ? 1 : 0) ||
     b.score - a.score ||
@@ -573,10 +566,10 @@ export function clamp(x: number, lo: number, hi: number): number {
 // the holder publishes when it last used the claimed box plus the window it will hold it unused
 // every peer judges the claim itself, so nothing depends on the idle holder waking up
 export const LEASE_IDLE_CHOICES_MIN = [5, 15, 30, 60] as const;
-export const LEASE_IDLE_DEFAULT_MIN = 30;
-export const CLAIM_GRACE_CAP_MS = 5 * 60_000;
+const LEASE_IDLE_DEFAULT_MIN = 30;
+const CLAIM_GRACE_CAP_MS = 5 * 60_000;
 // beyond this the two clocks disagree too much to trust, so no correction is applied
-export const SKEW_CAP_MS = 10 * 60_000;
+const SKEW_CAP_MS = 10 * 60_000;
 
 // snap a requested idle window to one of the offered intervals, 5 15 30 60 minutes
 export function snapLeaseIdleMin(v: unknown): number {

@@ -17,6 +17,7 @@ import {
   bpwOf,
   bpwQuality,
   capacityScore,
+  familyTokens,
   samenessScore,
   rankForFit,
   rankCandidates,
@@ -297,6 +298,16 @@ assert.ok(samenessScore(IQ3, IQ4_FILE) < 9 && samenessScore(IQ3, IQ4_FILE) >= 5,
 assert.ok(samenessScore(IQ3, TERNARY_BOX) < samenessScore(IQ3, IQ4_FILE), "a ternary fork is further away than a re-quant of the same file");
 assert.equal(samenessScore(IQ3, OTHER_FAMILY), 1, "a different model is not a stand-in for this conversation");
 assert.equal(samenessScore(IQ3, null), 5, "unknown evidence is neutral");
+
+// size is part of the model, so eviction cannot read a small build as a stand-in for a big one
+// a conversation that fills a 32k box has to be compacted again onto a 4b build of the same family
+const ALPHA_8B = { idOrName: "model-alpha-8b", modelPath: "/nix/store/ggg/Model-Alpha-8B-IQ3_K_S.gguf" };
+const ALPHA_4B = { idOrName: "model-alpha-4b", modelPath: "/nix/store/ggg/Model-Alpha-4B-IQ3_K_S.gguf" };
+const ALPHA_8B_OTHER = { idOrName: "model-alpha-8b", modelPath: "/nix/store/hhh/Model-Alpha-8B-IQ3_K_S.gguf" };
+assert.ok(familyTokens(ALPHA_4B).includes("4b"), "a size written with its letters is kept, it is what tells two builds apart");
+assert.ok(!familyTokens(IQ3).some((t) => /^\d+$/.test(t)), "shard digits say nothing about the model");
+assert.ok(samenessScore(ALPHA_8B, ALPHA_4B) < samenessScore(ALPHA_8B, ALPHA_8B_OTHER), "a much smaller build of the same family is a worse landing spot than one of the same size");
+assert.ok(samenessScore(ALPHA_8B, ALPHA_8B_OTHER) >= 8, "same family, same size, same quant from another file is still a near-equivalent box");
 
 // availability beats fit, an idle worse box outranks a busy perfect one
 const PERFECT = { key: "srv-big/m", provider: "big", label: "big/m", modelProfile: { quality: 9.5, speedEst: 9, sizeB: 8, activeB: null }, kind: "loopback", nCtx: 262144, same: 10 };

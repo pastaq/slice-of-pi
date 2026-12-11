@@ -70,17 +70,19 @@ export function capacityScore(nCtx: number | null | undefined): number {
 const PATH_STOP = new Set(["models", "model", "model_path", "gguf", "nix", "store", "the", "and", "with", "shard"]);
 
 // tokens that identify which model this is, from the file being served plus the id and name in models.json
-// shard indices and hash directories are stripped
+// a run of digits alone is a shard index or a hash directory and says nothing, so it goes
+// a size written with its letters stays, since 27b beside 4b is the difference between a box that can hold
+// this conversation and one that has to compact it, and eviction ranks by this
 export function familyTokens(e: ServerEvidence | null | undefined): string[] {
   if (!e) return [];
   const file = String(e.modelPath ?? "").split("/").pop() ?? "";
-  const text = `${file} ${e.idOrName ?? ""}`.toLowerCase().replace(/\b0*\d{1,6}\b/g, " ");
+  const text = `${file} ${e.idOrName ?? ""}`.toLowerCase();
   return [
     ...new Set(
       text
-        .split(/[^a-z]+/)
+        .split(/[^a-z0-9]+/)
         .map((t) => t.trim())
-        .filter((t) => t.length > 2 && !PATH_STOP.has(t)),
+        .filter((t) => (t.length > 2 || SIZE_TOKEN.test(t)) && !PATH_STOP.has(t) && !/^\d+$/.test(t)),
     ),
   ];
 }
@@ -106,16 +108,22 @@ export function samenessScore(a: ServerEvidence | null | undefined, b: ServerEvi
     const ta = familyTokens(a);
     const tb = familyTokens(b);
     if (!ta.length || !tb.length) return 5;
-    return tokenSameness(ta, tb);
+    return tokenSameness(familyOnly(ta), familyOnly(tb));
   }
   if (ka && kb && ka === kb) return 10;
   const qa = quantQuality(a.modelPath) ?? quantQuality(a.ftype) ?? quantQuality(a.idOrName);
   const qb = quantQuality(b.modelPath) ?? quantQuality(b.ftype) ?? quantQuality(b.idOrName);
   const sameQuant = qa !== undefined && qb !== undefined && qa === qb;
-  const fam = tokenSameness(familyTokens(a), familyTokens(b));
+  const fam = tokenSameness(familyOnly(familyTokens(a)), familyOnly(familyTokens(b)));
   // a different file, so how much would this conversation's behaviour change
   // family match first, then how far apart the quants are
   // a re-quant of the same model is close, a ternary fork of it is not, a different model is a coin flip on voice and ability
+  // a smaller build of the same family is different weights, and a conversation that fills the larger one has to be compacted onto it
+  if (fam >= 8) {
+    const sa = sizeToken(familyTokens(a));
+    const sb = sizeToken(familyTokens(b));
+    if (sa && sb && sa !== sb) return sameQuant ? 4 : 2;
+  }
   if (fam >= 8) {
     if (sameQuant) return 9; // two machines serving equivalent weights
     if (qa === undefined || qb === undefined) return 7; // family match, quant unknown
@@ -123,6 +131,19 @@ export function samenessScore(a: ServerEvidence | null | undefined, b: ServerEvi
   }
   if (fam >= 4) return sameQuant ? 5 : 3.5; // related, different build/fork
   return sameQuant ? 2.5 : 1; // different model
+}
+
+// 4b, 27b, 35b-a3b and 8x7b are model sizes, they say how big the weights are rather than which model they are
+const SIZE_TOKEN = /^\d{1,4}(\.\d)?b(a\d{1,3}b)?(x\d+b)?$/;
+const QUANT_TOKEN = /^(iq|q)\d/;
+
+const sizeToken = (tokens: string[]): string => tokens.find((t) => SIZE_TOKEN.test(t)) ?? "";
+
+// a quant and a size are packaging, they must not carry a family match on their own
+// two same-size same-quant models of different families would otherwise read as the same model
+function familyOnly(tokens: string[]): string[] {
+  const kept = tokens.filter((t) => !SIZE_TOKEN.test(t) && !QUANT_TOKEN.test(t));
+  return kept.length ? kept : tokens;
 }
 
 function tokenSameness(ta: string[], tb: string[]): number {

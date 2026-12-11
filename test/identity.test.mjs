@@ -508,10 +508,37 @@ const sent = [];
   thiefRec.leasing = null;
   thief.close();
 
+  // the picker reads as aligned columns, one identity per row, no fact stated twice, nothing dangling
+  const listed = [];
+  const picker = ctx.ui.select;
+  ctx.ui.select = async (_t, items) => {
+    listed.push(...items);
+    return undefined;
+  };
+  await commands.models.handler("", ctx);
+  ctx.ui.select = picker;
+  assert.equal(listed.length, 3, `twins fold to one row, and a cloud entry keeps its own: ${JSON.stringify(listed)}`);
+  for (const l of listed) {
+    assert.ok(!l.includes("via"), `a row does not put reach into prose: ${l}`);
+    assert.ok(!l.includes("/alpha.m"), `a row names the box once, not provider/model beside it: ${l}`);
+    assert.ok(l.split("lan_box").length <= 2 && l.split("other_box").length <= 2, `the box appears once: ${l}`);
+    assert.ok(!/\s$/.test(l), `and a row carries no trailing spaces: ${JSON.stringify(l)}`);
+    assert.ok(!/peer [0-9a-f]{4}/.test(l), `no holder tag reaches a row: ${l}`);
+  }
+  // the state of a box is the last column, so a human scans one edge to see what is free
+  const stateCol = listed.map((l) => l.match(/ (idle|busy )/)?.index ?? -1).filter((c) => c >= 0);
+  assert.equal(stateCol.length, 2, `both fleet rows carry a state, and the cloud row carries none: ${JSON.stringify(listed)}`);
+  assert.ok(stateCol.every((c) => c === stateCol[0]), `every row's state starts at the same column: ${stateCol.join(",")} in ${JSON.stringify(listed)}`);
+  // ⚑ marks any leased box and ◀ the one we stand on, and a leased row still says busy or idle
+  assert.match(listed[1], /⚑/, `a box leased by another session is flagged: ${listed[1]}`);
+  assert.match(listed[0], /◀/, `the row we stand on is marked: ${listed[0]}`);
+  assert.equal(listed.filter((l) => l.includes("⚑")).length, 1, `only the leased box is flagged: ${JSON.stringify(listed)}`);
+  assert.match(listed[1], /(idle|busy )/, `and a leased row still shows its slot state: ${listed[1]}`);
+
   a.srv.close();
   b.srv.close();
   c.srv.close();
-  console.log("identity.test.mjs: all assertions passed (live-derived dedup, shared lease key, name rendering)");
+  console.log("identity.test.mjs: all assertions passed (live-derived dedup, shared lease key, name rendering, aligned picker rows)");
   process.exit(0);
 }
 

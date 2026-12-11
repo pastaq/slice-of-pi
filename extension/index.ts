@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { Container, type SettingItem, SettingsList } from "@earendil-works/pi-tui";
+import { Container, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
   claimRespected,
@@ -1497,8 +1497,9 @@ export default function (pi: ExtensionAPI) {
     return slots.get(identityOf(m?.provider))?.nCtx ?? evidenceOf(m)?.nCtx ?? m?.contextWindow ?? undefined;
   }
 
+  // binary rounding, so a 131072 token window reads 128k here exactly as it does on a picker row
   function kOf(n: number): string {
-    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+    return n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);
   }
 
   // Compaction is only worth what it costs when the conversation would crowd the box it lands on.
@@ -2690,47 +2691,67 @@ ${r.text}`,
         return;
       }
       const scoped = ctx.scopedModels?.length ? (ctx.scopedModels as any[]).map((s) => s.model) : ctx.modelRegistry.getAll();
-      const items: string[] = [];
-      const picked: any[] = [];
       const theme = ctx.ui.theme as any;
       const cur = ctx.model ? modelKey(ctx.model) : "";
       // LAN and tailnet twins of one server collapse to a single entry, the representative address we poll successfully, LAN first
       // cloud providers are never deduped, only our own boxes
       const reps = new Set(dedupeFleet(scoped.filter((m: any) => isFleetHost(m.baseUrl))));
+      // four cells every row has, the label a human reads, the box it lives on, how we reach it, the room it runs,
+      // then what that box is doing. The reach says VPN only once, since reaching it that way is also why it cannot be leased.
+      const rows: { m: any; cells: string[]; state: string; tone: string; whole: string; flags: string }[] = [];
       for (const m of scoped) {
         const fleet = isFleetHost(m.baseUrl);
         if (fleet && !reps.has(m)) continue; // twin folded into the representative
         const key = modelKey(m);
         const other = leasedByOther(key);
         const slot = slots.get(identityOf(m.provider));
-        let via = "";
+        let reach = "";
         if (fleet) {
           try {
-            via = `  ·via ${hostKind(new URL(m.baseUrl ?? "").hostname)}`;
+            reach = hostKind(new URL(m.baseUrl ?? "").hostname);
           } catch {
-            /* keep */
+            /* an address we cannot read leaves the reach cell empty */
           }
-          // two things a human needs to choose well and models.json cannot say, how much room the box really has, and whether it is reachable only over the VPN
-          if (slot?.nCtx) via += `  ·${ctxLabel(slot.nCtx)}`;
-          if (slot?.kind === "tailnet") via += `  \u00b7VPN only`;
+          if (slot?.kind === "tailnet") reach = "vpn only";
         }
-        const label = `${m.name || m.id}  ${m.provider}/${m.id}${via}`;
-        let suffix = "";
-        if (key === cur) suffix = theme.fg("accent", " ← current");
-        if (other) {
-          items.push(theme.fg("error", `${label} — claimed by ${peerTag(other)}${suffix}`));
-        } else if (leasingEnabled && heldKey === key) {
-          items.push(theme.fg("success", `⚑ ${label} — claimed by you`));
-        } else if (slot?.state === "busy") {
-          items.push(`${label}  ${theme.fg("warning", `busy ${slot.busy}/${slot.slots}`)}${suffix}`);
+        const mine = leasingEnabled && heldKey === key;
+        let state = "";
+        let tone = "dim";
+        if (slot?.state === "busy") {
+          state = `busy ${slot.busy}/${slot.slots}`;
+          tone = "warning";
         } else if (slot?.state === "idle") {
-          items.push(`${label}  ${theme.fg("success", "idle")}${suffix}`);
-        } else {
-          items.push(`${label}${slot && slot.state !== "external" ? `  ${theme.fg("dim", slot.state)}` : ""}${suffix}`);
+          state = "idle";
+          tone = "success";
+        } else if (slot && slot.state !== "external") {
+          state = slot.state;
         }
-        picked.push(m);
+        // ⚑ says a box is leased by anyone, ◀ says this is the model you stand on. Who holds a foreign
+        // claim is a detail for the refusal and for /rank, so no holder tag reaches a row.
+        const flags = `${other || mine ? " \u2691" : ""}${key === cur ? " \u25c0" : ""}`;
+        // a red row and a green row are how a claim reads at a glance, so the whole row keeps its colour
+        const whole = other ? "error" : mine ? "success" : "";
+        rows.push({
+          m,
+          cells: [m.name || m.id, m.provider, reach, fleet && slot?.nCtx ? kOf(slot.nCtx) : ""],
+          state,
+          tone,
+          whole,
+          flags,
+        });
       }
-      const choice = await ctx.ui.select("Models (red rows are claimed by another session, ⚑ marks yours)", items);
+      // pad every cell to the widest in its column, so each row's state starts at the same place
+      const w = [0, 1, 2, 3].map((i) => Math.max(1, ...rows.map((r) => visibleWidth(r.cells[i] ?? ""))));
+      const pad = (s: string, i: number) => s + " ".repeat(Math.max(0, w[i] - visibleWidth(s)));
+      const items: string[] = rows.map((r) => {
+        const cells = r.cells.map((c, i) => pad(c, i)).join("  ");
+        if (r.whole) return theme.fg(r.whole, `${cells}${r.state ? `  ${r.state}` : ""}${r.flags}`);
+        const cols = `${pad(r.cells[0], 0)}  ${theme.fg("dim", pad(r.cells[1], 1))}  ${theme.fg("dim", pad(r.cells[2], 2))}  ${theme.fg("dim", pad(r.cells[3], 3))}`;
+        const tail = r.state || r.flags ? `  ${theme.fg(r.tone, `${r.state}${r.flags}`)}` : "";
+        return tail ? `${cols}${tail}` : cols.trimEnd(); // a cloud row has no state, so it ends where its cells do
+      });
+      const picked: any[] = rows.map((r) => r.m);
+      const choice = await ctx.ui.select("Models (red is claimed by another session, ⚑ any lease, ◀ where you are)", items);
       if (choice === undefined) return;
       const m = picked[items.indexOf(choice)];
       if (!m) return;

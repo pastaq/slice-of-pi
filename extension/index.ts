@@ -51,6 +51,13 @@ function envOf(name: string): string | undefined {
   return process.env[`${ENV_PREFIX}${name}`];
 }
 
+// one bounded config number, a bad value falls back rather than spinning the poll loop or holding a lease forever
+function numOf(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 // session entry customType, one spelling for reads and writes alike
 function entryType(kind: string): string {
   return `${PKG_ID}-${kind}`;
@@ -122,7 +129,8 @@ interface ProfileOverride {
   prefillTps?: number; // pretend measured prefill throughput
 }
 
-function loadConfig(): {
+// exported for the config guard case in test/leaseidle.test.mjs
+export function loadConfig(): {
   portBase: number;
   portSpan: number;
   pollMs: number;
@@ -140,17 +148,18 @@ function loadConfig(): {
       /* optional file, either name */
     }
   }
+  const idleDefault = snapLeaseIdleMin(cfg.leaseIdleMins) * 60_000;
   return {
-    portBase: Number(envOf("PORT") || cfg.fleetPortBase || 8790),
-    portSpan: Number(cfg.fleetPortSpan || 10),
-    pollMs: Number(envOf("POLL_MS") || cfg.pollMs || 5000),
+    portBase: numOf(envOf("PORT") || cfg.fleetPortBase, 8790, 1024, 65535),
+    portSpan: numOf(cfg.fleetPortSpan, 10, 1, 64),
+    pollMs: numOf(envOf("POLL_MS") || cfg.pollMs, 5000, 200, 3_600_000),
     // how many queued tasks may run at once, clamped so a queue cannot take the whole fleet
-    queueParallel: Math.max(1, Math.min(4, Number(cfg.queueParallel || 2))),
+    queueParallel: numOf(cfg.queueParallel, 2, 1, 4),
     // auto-release window in minutes, snapped to 5 15 30 60, default 30
     // SLICE_OF_PI_LEASE_IDLE_MS sets raw milliseconds for tests and skips snapping
     leaseIdleMs: envOf("LEASE_IDLE_MS")
-      ? Number(envOf("LEASE_IDLE_MS"))
-      : snapLeaseIdleMin(cfg.leaseIdleMins) * 60_000,
+      ? numOf(envOf("LEASE_IDLE_MS"), idleDefault, 250, 86_400_000)
+      : idleDefault,
     profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:

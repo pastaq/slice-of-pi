@@ -7,6 +7,7 @@
 import http from "node:http";
 import assert from "node:assert/strict";
 import { claimRespected, fingerprintProps } from "../extension/scoring.ts";
+import { loadConfig } from "../extension/index.ts";
 import { foreignAnnounce, sleep } from "./harness.mjs";
 
 
@@ -35,6 +36,19 @@ function mockServer(props) {
 
 
 async function main() {
+  // a bad config value falls back instead of spinning the poll loop at the 1 ms floor or holding a lease forever
+  for (const k of ["POLL_MS", "LEASE_IDLE_MS", "PORT"]) delete process.env[`SLICE_OF_PI_${k}`];
+  process.env.SLICE_OF_PI_POLL_MS = "abc";
+  process.env.SLICE_OF_PI_LEASE_IDLE_MS = "abc";
+  process.env.SLICE_OF_PI_PORT = "9";
+  const bad = loadConfig();
+  assert.equal(bad.pollMs, 5000, `a non-numeric poll interval falls back to the default instead of firing at the 1 ms floor: ${bad.pollMs}`);
+  assert.equal(bad.portBase, 1024, `a port under 1024 is clamped up: ${bad.portBase}`);
+  assert.ok(Number.isFinite(bad.leaseIdleMs) && bad.leaseIdleMs > 0, `a non-numeric idle window is still a window: ${bad.leaseIdleMs}`);
+  const fresh = Date.now();
+  assert.ok(fresh - fresh < bad.leaseIdleMs, "a fresh lease sits inside its own window, so the release check can fire");
+  for (const k of ["POLL_MS", "LEASE_IDLE_MS", "PORT"]) delete process.env[`SLICE_OF_PI_${k}`];
+
   const box = await mockServer(PROPS);
   const models = [{ provider: "lan_box", id: "alpha.m", name: "Box", baseUrl: `http://127.0.0.1:${box.port}/v1` }];
   const idleMs = 1200;

@@ -1063,6 +1063,13 @@ export default function (pi: ExtensionAPI) {
     return `subagents: ${subagentMode}`;
   }
 
+  // the row in a few words, the long version lives in the README and in a refusal that needs explaining
+  function subagentWhy(): string {
+    if (subagentMode === "local") return "this box only";
+    if (subagentMode === "off") return "no delegation";
+    return "other boxes only";
+  }
+
   function renderWidget() {
     const ctx = ctxRef;
     if (!ctx) return;
@@ -1936,13 +1943,7 @@ export default function (pi: ExtensionAPI) {
       // show our own server too, with the own-slot flag on it is a legitimate target
       // rankLine spells out its price of queueing behind your turn and evicting your prefix cache, so the choice is informed
       lines.push(
-      `subagents: ${subagentMode} — ${
-        subagentMode === "local"
-          ? "this session's own server is the only target, dispatch is detached so a child starts when this turn releases the slot"
-          : subagentMode === "off"
-            ? "delegation is disabled, fleet_subagent and fleet_batch will refuse, and the model works locally"
-            : "human setting, children run on other machines only and never on this session's own server"
-      }`
+      `subagents: ${subagentMode} — ${subagentWhy()}`
       );
       if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back, nothing is sent while parked`);
       lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
@@ -2341,16 +2342,13 @@ export default function (pi: ExtensionAPI) {
     leaseExpired = false;
     lastLeaseUseAt = Date.now(); // the window starts now, on the clock peers judge by
     const rivalNote = others.length
-      ? `\nCurrently on it: ${peerWho(others[0])}. They are now the ones being pushed out — refused in their /models, compacted and migrated when idle. Their running turn finishes first; yours queues behind it.`
+      ? `\nCurrently on it: ${peerWho(others[0])}, they are the ones being pushed out. Their running turn finishes first.`
       : "";
     persistFlags();
     ctx.ui.notify(
       leasingEnabled && heldKey
-        ? `slice-of-pi: ${displayKey(heldKey)} is now exclusively yours (announcing on :${myPort ?? "?"}). Other sessions are blocked from it until you release.${rivalNote}
-` +
-          (autoRelease
-            ? `Auto-release ON: if that box goes unused for ${minsOf(leaseIdleMs)} the lease is released (everyone else can use it) and re-claimed when you use it again. Turn auto-release off in /lease if you want it held regardless.`
-            : "Auto-release OFF: the lease is held however long this session sits idle.")
+        ? `slice-of-pi: ${displayKey(heldKey)} is now exclusively yours (announcing on :${myPort ?? "?"})${rivalNote}
+auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         : "slice-of-pi: could not claim that model",
       "info",
     );
@@ -2371,8 +2369,8 @@ export default function (pi: ExtensionAPI) {
     persistFlags();
     ctx.ui.notify(
       autoRelease
-        ? `slice-of-pi: auto-release ON — a lease unused for ${minsOf(leaseIdleMs)} is released (others can use the box) and re-claimed when you use it again`
-        : "slice-of-pi: auto-release OFF — the lease is held until you release it, however long you are away",
+        ? `slice-of-pi: auto-release on \u00b7 ${minsOf(leaseIdleMs)} idle`
+        : "slice-of-pi: auto-release off \u00b7 held until released",
       "info",
     );
     renderWidget();
@@ -2384,7 +2382,7 @@ export default function (pi: ExtensionAPI) {
     noteLeaseUse();
     persistFlags();
     ctx.ui.notify(
-      `slice-of-pi: auto-release window is now ${minsOf(leaseIdleMs)} without use of the leased box${autoRelease ? "" : " (auto-release is off, so it is not applied)"}`,
+      `slice-of-pi: auto-release window is now ${minsOf(leaseIdleMs)} idle${autoRelease ? "" : " · policy is off"}`,
       "info",
     );
     renderWidget();
@@ -2410,16 +2408,7 @@ export default function (pi: ExtensionAPI) {
     subagentMode = mode;
     legacySubagents = false;
     persistFlags();
-    ctx.ui.notify(
-      `slice-of-pi: ${subagentText()} — ${
-        mode === "local"
-          ? "children run on this session's own box only, detached so a child starts once your turn releases the slot"
-          : mode === "off"
-            ? "no delegation, fleet_subagent and fleet_batch will refuse and the work stays local"
-            : "children run on other boxes only, never this session's own"
-      }`,
-      "info",
-    );
+    ctx.ui.notify(`slice-of-pi: ${subagentText()} — ${subagentWhy()}`, "info");
     renderWidget();
   }
 
@@ -2620,8 +2609,8 @@ export default function (pi: ExtensionAPI) {
   function leaseStatus(ctx: ExtensionCommandContext): void {
     const claim = heldKey
       ? leaseExpired
-        ? `${displayKey(heldKey)} idle-released (free for others until this session uses it again)`
-        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` — also claimed by ${holdersOf(heldKey).map((r) => peerShort(r)).join("; ")}` : ""}`
+        ? `${displayKey(heldKey)} idle-released \u00b7 lent to others`
+        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` (+${holdersOf(heldKey).map((r) => peerShort(r)).join("; ")})` : ""}`
       : "nothing claimed";
     const rank = lastRank
       ? `ranked ${clockOf(lastRank.at)} (${lastRank.trigger}) — best free ${lastRank.best ? rankLine(lastRank.best) : "none"}`
@@ -2630,18 +2619,12 @@ export default function (pi: ExtensionAPI) {
       [
         `${PKG_ID} v${PKG_VERSION} · announce :${myPort ?? "NOT BOUND"} · ${peers.size} peer session(s) seen`,
         `${leaseText()}${heldKey ? ` — ${claim}` : ""}`,
-        `auto-release: ${autoRelease ? `on — a lease unused for ${minsOf(leaseIdleMs)} goes back` : "off — held until released"}`,
+        `auto-release: ${autoRelease ? `on · ${minsOf(leaseIdleMs)} idle` : "off"}`,
         `queue: ${queue.length ? `${queue.filter((q) => q.status === "queued").length} waiting, ${queueActive} running, ${queue.filter((q) => q.status !== "queued").length} finished` : "empty"}`,
-        `${subagentText()} — ${
-          subagentMode === "local"
-            ? "this session's server is the only target, detached dispatch releases the slot first"
-            : subagentMode === "off"
-              ? "no delegation, /lease subagents remote or local reopens it"
-              : "other boxes only, and no model flag can open this session's server"
-        }`,
+        `${subagentText()} — ${subagentWhy()}`,
         ...(parked
           ? [
-              `parked on ${displayKey(parked.key)} — leased by ${parked.short}, nothing of ours runs there, moves itself when a box frees`,
+              `parked on ${displayKey(parked.key)} — held by ${parked.short}, moves when a box frees`,
             ]
           : []),
         rank,

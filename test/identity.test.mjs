@@ -452,7 +452,7 @@ const sent = [];
   const stt = notes[notes.length - 1];
   assert.match(stt, /lease: off/, `status reports the lease: ${stt}`);
   assert.doesNotMatch(stt, /holding /, "and reports no claim");
-  assert.match(stt, /auto-release: on \u2014 a lease unused for 30 min goes back/, "and the idle policy with its window");
+  assert.match(stt, /auto-release: on \u00b7 30 min idle/, "and the idle policy with its window");
   assert.match(stt, /subagents: remote —/, "and where subagents may run");
   assert.match(stt, /ranked \d\d:\d\d \(/, "and when the fleet was last ranked, and why");
   assert.doesNotMatch(stt, /srv-/, "status speaks in names, not hashes");

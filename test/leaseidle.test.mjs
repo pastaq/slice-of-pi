@@ -94,7 +94,7 @@ async function main() {
   // claim
   const n0 = notes.length;
   await commands.lease.handler("set_lease on", ctx);
-  assert.match(since(n0), /Auto-release ON: if that box goes unused for 1s/, "arming a lease states the idle window it will hold for");
+  assert.match(since(n0), /auto-release: on · 1s idle/, "arming a lease states the idle window it will hold for");
   await sleep(900);
   const a = await read();
   const key = a.leasing;
@@ -189,7 +189,7 @@ async function main() {
   assert.match(since(n4), /being pushed out/, "and says who moves");
   assert.equal((await read()).leasing, key, "and the claim is ours again");
   await commands.lease.handler("autolease off", ctx);
-  assert.match(since(n4), /auto-release OFF/, "the human can turn the policy off per session");
+  assert.match(since(n4), /auto-release off/, "the human can turn the policy off per session");
   await sleep(idleMs + 1400);
   const d = await read();
   assert.equal(d.leasing, key, "with auto-release off the lease is held however long the session is away");
@@ -203,7 +203,7 @@ async function main() {
   assert.match(since(n4), /auto-release OFF/, "status reports the current policy");
   const n5 = notes.length;
   await commands.lease.handler("autolease on", ctx);
-  assert.match(since(n5), /auto-release ON — a lease unused for 15 min/, "and turning it back on states the window");
+  assert.match(since(n5), /auto-release on · 15 min idle/, "and turning it back on states the window");
 
   thief.close();
   box.srv.close();

@@ -33,9 +33,8 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
 
-The tools the model sees are `fleet_subagent`, `fleet_batch` for 1 to 8 independent tasks in one call,
-`fleet_status`, the same view the model reads before it delegates, and `fleet_results`, which prints
-the children in flight and what finished unattended.
+The tools the model sees are `fleet_subagent` for one step, `fleet_batch` for 1 to 8 independent tasks
+in one call, `fleet_status` for what is free right now, and `fleet_results` for the children in flight.
 
 ## Behaviour worth knowing
 

@@ -170,9 +170,10 @@ cannot be unstored, only rewritten.
 - `timeout 240 pi -p "Reply with exactly: ok"` from a directory using this extension proves the real pi loader
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,
-  `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS` and
+  `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_CHILD_WAIT_MS`, `SLICE_OF_PI_LEASE_IDLE_MS` and
   `SLICE_OF_PI_ALLOW_TAILNET_LEASE`. A config number that is not a number falls back to its
-  default rather than reaching a timer or a lease.
+  default rather than reaching a timer or a lease. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
+  test uses to watch a bounded wait release.
 - Read-only live checks are always allowed. `curl http://127.0.0.1:8790/lease` returns this session's own
   announce record, ports `8790` and up hold the other sessions on the host, and `fleet_status` shows the fleet
   as this session sees it.

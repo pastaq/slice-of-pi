@@ -34,6 +34,7 @@ import {
   rankLine,
   samenessScore,
   ctxLabel,
+  queueCounts,
   saneName,
   snapLeaseIdleMin,
   type Candidate,
@@ -285,6 +286,12 @@ export default function (pi: ExtensionAPI) {
   let queueActive = 0;
   const QUEUE_CAP = 20;
 
+  function queueLine(): string {
+    if (!queue.length) return "queue: empty";
+    const c = queueCounts(queue);
+    return `queue: ${c.waiting} waiting, ${c.running} running, ${c.ended} finished`;
+  }
+
   let leasingEnabled = false; // lease flag from /lease, persisted per session
   // where this session's children may run, one list drives the /lease row, the status line and the parser
   const SUBAGENT_MODES = ["remote", "local", "off"] as const;
@@ -320,6 +327,12 @@ export default function (pi: ExtensionAPI) {
   let parked: { key: string; holderId: string; tag: string; since: number } | undefined;
   const parkedNoted = new Map<string, number>(); // one notice per foreign claim, a full fleet must not nag
   const EVICT_COMPACT_WAIT_MS = 90_000; // compaction can queue behind the holder
+
+  // a wedged child must not hold a queue slot or a command forever, one bound read where it is used
+  // SLICE_OF_PI_CHILD_WAIT_MS is raw milliseconds so a test can watch the wait release
+  function childWaitMs(): number {
+    return numOf(envOf("CHILD_WAIT_MS"), 30 * 60_000, 250, 24 * 3_600_000);
+  }
   // a conversation at or under this share of the landing box's window moves without compaction
   const COMPACTION_FILL = 0.8;
 
@@ -1182,8 +1195,11 @@ export default function (pi: ExtensionAPI) {
     ];
     if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.tag} holds it`);
     parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
+    // the counts come from the entries, not from the slot counter, since a freed slot and a live
+    // child are different things once a wait has been bounded
     const waiting = queue.filter((q) => q.status === "queued").length;
-    if (waiting || queueActive) parts.push(`queue: ${waiting} waiting${queueActive ? `, ${queueActive} running` : ""}`);
+    const running = queue.filter((q) => q.status === "running").length;
+    if (waiting || running) parts.push(`queue: ${waiting} waiting${running ? `, ${running} running` : ""}`);
     if (childKeys.size) parts.push(`${childKeys.size} subagent(s)`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
     ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
@@ -1240,7 +1256,7 @@ export default function (pi: ExtensionAPI) {
     if (subagentMode === "off") {
       return "Delegation is off in this session, /lease subagents off. fleet_subagent and fleet_batch will refuse, so do the work yourself and do not offer to delegate. fleet_status still reads the fleet.";
     }
-    const usable = freeCandidates("code");
+    const usable = freeCandidates("code", reservedKeys);
     const lines: string[] = [];
     lines.push("Fleet capacity is yours to spend, and using it is the default rather than a favour.");
     if (usable.length) {
@@ -1280,21 +1296,32 @@ export default function (pi: ExtensionAPI) {
   function pumpQueue(): void {
     const ctx = ctxRef;
     if (!ctx || !queue.some((q) => q.status === "queued")) return;
-    // a running item already holds a box, and that box must not be offered to the next item before /slots reports it busy
-    const reserved = new Set(queue.filter((q) => q.status === "running" && q.key).map((q) => q.key as string));
     while (queueActive < cfg.queueParallel) {
       const next = queue.find((q) => q.status === "queued");
       if (!next) break;
-      const free = freeCandidates(next.cls, reserved)[0];
+      // one ledger with dispatch and batch, so a queue child sees the box a detached child still holds,
+      // and it holds its own box there until the child closes rather than until /slots reports it busy
+      const free = freeCandidates(next.cls, reservedKeys)[0];
       const model = free ? modelForKey(free.key) : undefined;
       if (!model) break; // still saturated, retried on the next poll at no cost
       queueActive++;
-      reserved.add(free.key);
+      reservedKeys.add(free.key);
       next.status = "running";
       next.key = free.key;
       next.note = `running on ${free.key}`;
       const childSid = `${self.sessionId}-queue-${next.id}-${Date.now().toString(36)}`;
-      void startChild(model, next.task, next.cwd, next.cls, childSid).done
+      const { done } = startChild(model, next.task, next.cwd, next.cls, childSid);
+      // a wedged child must not stop the queue draining for the rest of the session, so its slot
+      // is freed at the bound while the entry and its box stay held until the child really closes
+      let slotFreed = false;
+      const cap = setTimeout(() => {
+        slotFreed = true;
+        next.note = `still running after ${minsOf(childWaitMs())}, it reports itself when it finishes`;
+        queueActive--;
+        renderWidget();
+      }, childWaitMs());
+      cap.unref?.();
+      done
         .then((r) => {
           next.status = r.code === 0 ? "done" : "failed";
           next.note = `exit ${r.code ?? "ended"} on ${model.provider}/${model.id}`;
@@ -1309,7 +1336,9 @@ export default function (pi: ExtensionAPI) {
           next.note = (e as Error).message;
         })
         .finally(() => {
-          queueActive--;
+          clearTimeout(cap);
+          reservedKeys.delete(free.key);
+          if (!slotFreed) queueActive--;
           renderWidget();
         });
     }
@@ -2725,7 +2754,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         `${PKG_ID} v${PKG_VERSION} · announce :${myPort ?? "NOT BOUND"} · ${peers.size} peer session(s) seen`,
         `${leaseText()}${heldKey ? ` — ${claim}` : ""}`,
         `auto-release: ${autoRelease ? `on · ${minsOf(leaseIdleMs)} idle` : "off"}`,
-        `queue: ${queue.length ? `${queue.filter((q) => q.status === "queued").length} waiting, ${queueActive} running, ${queue.filter((q) => q.status !== "queued").length} finished` : "empty"}`,
+        `queue: ${queueLine()}`,
         `${subagentText()} — ${subagentWhy()}`,
         ...(parked
           ? [
@@ -2751,7 +2780,12 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
     const childSid = `${selfRecord().sessionId}-child-${Date.now().toString(36)}-${childKeys.size + 1}`;
     ctx.ui.notify(`slice-of-pi: subagent starting on ${model.provider}/${model.id} (class ${cls}, score ${chosen?.score ?? "?"})…`, "info");
     try {
-      const r = await startChild(model, task, ctx.cwd, cls, childSid).done;
+      const { job, done } = startChild(model, task, ctx.cwd, cls, childSid);
+      const r = await waitOrRelease(done, job, childWaitMs());
+      if (r.gaveUp) {
+        ctx.ui.notify(`slice-of-pi: the child on ${model.provider}/${model.id} is still running after ${minsOf(childWaitMs())}, it reports itself when it finishes`, "info");
+        return;
+      }
       pi.sendMessage({
         customType: "subagent-result",
         content: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} · task class ${cls} · score ${chosen?.score ?? "?"}]
@@ -2762,7 +2796,8 @@ ${r.text}`,
     } catch (e) {
       ctx.ui.notify(`slice-of-pi: subagent failed: ${(e as Error).message}`, "error");
     } finally {
-      childKeys.delete(childSid);
+      // a child that is still running keeps its registration, its close handler frees it
+      if (!childJobs.get(childSid)?.detached) childKeys.delete(childSid);
       renderWidget();
     }
   }

@@ -4,7 +4,7 @@
 // run with node --experimental-strip-types test/delegate.test.mjs
 import http from "node:http";
 import { createHash } from "node:crypto";
-import { fingerprintProps } from "../extension/scoring.ts";
+import { fingerprintProps, queueCounts } from "../extension/scoring.ts";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { foreignAnnounce, sleep } from "./harness.mjs";
@@ -52,6 +52,14 @@ const freshOpts = () => ({
 });
 
 async function main() {
+  // a bounded child wait frees the slot while the child lives on, so the counters read the entries
+  // and a running task is never counted as finished
+  assert.deepEqual(
+    queueCounts([{ status: "queued" }, { status: "running" }, { status: "done" }, { status: "failed" }, { status: "running" }]),
+    { waiting: 1, running: 2, ended: 2 },
+    "counts the queue by entry state",
+  );
+
   const a = await mockServer(PROPS_A);
   const b = await mockServer(PROPS_B);
   const boxA = { provider: "box_a", id: "alpha.m", name: "Alpha", baseUrl: `http://127.0.0.1:${a.port}/v1` };

@@ -659,3 +659,17 @@ export function saneName(v: unknown): string {
   if (!s || /\s/.test(s) || s.length > 80) return "";
   return s;
 }
+
+// the human queue prints how much is waiting, running and finished
+// the counts come from the entries themselves, since a bounded wait can free a slot while its child lives on
+export function queueCounts(items: { status: string }[]): { waiting: number; running: number; ended: number } {
+  let waiting = 0;
+  let running = 0;
+  let ended = 0;
+  for (const q of items) {
+    if (q.status === "queued") waiting++;
+    else if (q.status === "running") running++;
+    else ended++;
+  }
+  return { waiting, running, ended };
+}

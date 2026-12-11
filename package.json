@@ -13,6 +13,7 @@
   ],
   "scripts": {
     "test": "node test/run.mjs && node tools/leakcheck.mjs",
+    "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm test"
   },
   "pi": {
@@ -38,5 +39,9 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
   }
 }

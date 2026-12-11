@@ -1,4 +1,6 @@
 node_modules
+# dev dependencies for the typecheck, and no lockfile by policy, the runner installs fresh
+package-lock.json
 
 # review and tooling artifacts, never part of a release
 *.patch

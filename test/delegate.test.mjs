@@ -259,6 +259,7 @@ async function main() {
   assert.equal(released.isError, false, "a released wait answers as a normal result, got " + JSON.stringify(released.details));
   assert.equal(released.details?.stillRunning, true, "it says the child is still going");
   assert.match(released.content[0].text, /the wait released and the child is still running/, "and it points at fleet_results");
+  assert.doesNotMatch(released.content[0].text, /ran NaN/, "the seconds it ran are real, a released wait has no finish time yet");
   const releasedDeadline = Date.now() + 20000;
   while (sent.length < releasedFollowAt && Date.now() < releasedDeadline) await sleep(400);
   assert.ok(sent.length >= releasedFollowAt, "the released child still reports itself when it finishes");

@@ -105,7 +105,8 @@ and a peer's raw fingerprint is never printed either.
 ## Tests
 
 `npm test` runs eight suites, each in its own child process with a bounded timeout, then the privacy
-gate. One suite on its own:
+gate. Types are checked by `npm run typecheck`, which needs `npm i` for typescript and the peer
+declarations, so it is a step of the release workflow rather than part of `npm test`. One suite on its own:
 
 ```bash
 node --experimental-strip-types test/fit.test.mjs

@@ -74,6 +74,11 @@ jobs:
       - name: Install peers
         run: npm install --no-audit --no-fund --no-package-lock
 
+      # The extension is TypeScript run through jiti, so nothing ever compiles it. This is where a
+      # wrong parameter type or a name pi never exports shows up.
+      - name: Typecheck
+        run: npm run typecheck
+
       # The gate. A release that cannot pass the fleet tests is not a release.
       - name: Test
         run: npm test

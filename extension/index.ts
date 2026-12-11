@@ -43,6 +43,9 @@ import {
   type TaskClass,
 } from "./scoring.ts";
 
+// pi does not export its Model type, and this is the object ctx.model hands us
+type Model = NonNullable<ExtensionContext["model"]>;
+
 // identity, the plugin is slice-of-pi, and npm needed a distinct name because slice-of-pi is taken
 const PKG_ID = "slice-of-pi";
 const NPM_NAME = "pi-slice-of-pi";
@@ -364,7 +367,8 @@ export default function (pi: ExtensionAPI) {
     return i < 0 ? local : `${local}/${modelPart(key)}`;
   };
   // provider/model lease key in canonical server identity, content derived, so LAN and tailnet views of one box agree
-  const modelKey = (m: { provider: string; id: string }) => `${identityOf(m.provider)}/${m.id}`;
+  // a session with no model resolves to no key, which matches nothing rather than crashing a comparison
+  const modelKey = (m: { provider: string; id: string } | undefined) => (m ? `${identityOf(m.provider)}/${m.id}` : "");
   const canonKey = (key: string): string => {
     if (!key) return key;
     const i = key.indexOf("/");
@@ -839,7 +843,7 @@ export default function (pi: ExtensionAPI) {
           }
           const url = slotsUrl(v.baseUrl);
           lastUrl = url;
-          const headers = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
+          const headers: Record<string, string> = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
           const t0 = Date.now();
           try {
             const res = await fetch(url, { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
@@ -1036,7 +1040,7 @@ export default function (pi: ExtensionAPI) {
   // with a fleet key set an unsigned claim is ignored, and a signed one ages out on the holder's own timestamp
   // a published fingerprint that settles to a different server than its own claim key names is contradicted
   function claimOf(r: PeerSession): string | null {
-    if (!claimSigned(cfg.fleetKey, r)) return null;
+    if (!claimSigned(cfg.fleetKey, { ...r, now: Date.now() })) return null;
     if (contradictedClaim(r)) return null;
     return claimRespected(r.leasing, {
       leaseExpired: r.leaseExpired,
@@ -1221,7 +1225,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // the slots a child could actually land on now, exclusions stay out so no path offers a busy or claimed box
-  function freeCandidates(cls: TaskClass, reserved: Set<string> = new Set()): Candidate[] {
+  function freeCandidates(cls: TaskClass, reserved: Set<string> = new Set()): RankedCandidate[] {
     return rankCandidates(candidatesFor(subagentMode), cls).filter((c) => !c.exclude && !reserved.has(c.key));
   }
 
@@ -2067,7 +2071,9 @@ export default function (pi: ExtensionAPI) {
     parameters: subagentSchema,
     async execute(toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
-      const cls: TaskClass = params.task_class && params.task_class !== "auto" ? (params.task_class as TaskClass) : classifyTaskText(params.task);
+      const task = String(params.task ?? "");
+      const pin = params.model ? String(params.model) : undefined;
+      const cls: TaskClass = params.task_class && params.task_class !== "auto" ? (String(params.task_class) as TaskClass) : classifyTaskText(task);
       if (subagentMode === "off") {
         return {
           isError: true,
@@ -2075,14 +2081,14 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      const { model, ranked, chosen } = pickIdleSlot(params.model, cls);
+      const { model, ranked, chosen } = pickIdleSlot(pin, cls);
       if (!model) {
-        const head = params.model
-          ? `no idle/unclaimed candidate matches "${params.model}" for task class "${cls}"`
+        const head = pin
+          ? `no idle/unclaimed candidate matches "${pin}" for task class "${cls}"`
           : `no fleet slot is idle and unclaimed right now (task class "${cls}")`;
         return {
           isError: true,
-          content: [{ type: "text", text: [head + ":", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n") + modeNote(params.model) }],
+          content: [{ type: "text", text: [head + ":", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n") + modeNote(pin) }],
           details: undefined,
         };
       }
@@ -2102,7 +2108,7 @@ export default function (pi: ExtensionAPI) {
         };
       }
       try {
-        const { job, done } = startChild(model, params.task, params.cwd || ctx.cwd, cls, childSid, onUpdate);
+        const { job, done } = startChild(model, task, String(params.cwd ?? "") || ctx.cwd, cls, childSid, onUpdate);
         if (params.wait !== true) {
           detachChild(job, done);
           renderWidget();
@@ -2117,12 +2123,12 @@ export default function (pi: ExtensionAPI) {
             details: { jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, detached: true },
           };
         }
-        const r = await waitOrRelease(done, job, (params.wait_seconds ?? 600) * 1000);
+        const r = await waitOrRelease(done, job, Number(params.wait_seconds ?? 600) * 1000);
         const caveat = own
           ? "\n\n(note: ran on this session's own server, which serves one request at a time, so your next turn re-reads its prefix cache)"
           : "";
         const head = r.gaveUp
-          ? `ran ${model.provider}/${model.id} for ${Math.round((job.finishedAt - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`
+          ? `ran ${model.provider}/${model.id} for ${Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`
           : `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " \u00b7 OWN SLOT" : ""})]`;
         return {
           // a wait that released is not a failure, the child is still going and reports itself later
@@ -2181,14 +2187,14 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      const tasks = (params.tasks ?? []) as Array<{ task: string; cwd?: string; timeout?: number; task_class?: string }>;
+      const tasks = (params.tasks ?? []) as Array<{ task?: string; cwd?: string; wait_seconds?: number; task_class?: string }>;
       // picks run one at a time so each child lands on a different box, then they all run together
-      const picked: Array<{ model: Model; key: string; q: (typeof tasks)[number]; cls: TaskClass }> = [];
+      const picked: Array<{ model: { provider: string; id: string }; key: string; q: (typeof tasks)[number]; cls: TaskClass }> = [];
       const skipped: Array<(typeof tasks)[number]> = [];
       for (const q of tasks) {
-        const cls: TaskClass = q.task_class && q.task_class !== "auto" ? (q.task_class as TaskClass) : classifyTaskText(q.task);
+        const cls: TaskClass = q.task_class && q.task_class !== "auto" ? (q.task_class as TaskClass) : classifyTaskText(q.task ?? "");
         const { model, chosen } = pickIdleSlot(undefined, cls);
-        if (!model || !chosen) {
+        if (!q.task || !model || !chosen) {
           skipped.push(q);
           continue;
         }
@@ -2203,9 +2209,9 @@ export default function (pi: ExtensionAPI) {
         };
       }
       renderWidget();
-      const runOne = async (m: Model, key: string, q: (typeof tasks)[number], cls: TaskClass, i: number) => {
+      const runOne = async (m: { provider: string; id: string }, key: string, q: (typeof tasks)[number], cls: TaskClass, i: number) => {
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
-        const { job, done } = startChild(m, q.task, q.cwd || ctx.cwd, cls, childSid);
+        const { job, done } = startChild(m, String(q.task ?? ""), String(q.cwd ?? "") || ctx.cwd, cls, childSid);
         if (params.wait !== true) {
           detachChild(job, done);
           return { m, cls, code: null, out: "", err: false, job };
@@ -2228,7 +2234,7 @@ export default function (pi: ExtensionAPI) {
         const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "ended"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
         if (skipped.length)
           blocks.push(
-            `not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${q.task.slice(0, 200)}`).join("\n")}` + modeNote(),
+            `not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${String(q.task ?? "").slice(0, 200)}`).join("\n")}` + modeNote(),
           );
         if (params.wait !== true) {
           return {

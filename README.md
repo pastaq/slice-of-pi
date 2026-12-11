@@ -26,7 +26,7 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/lease set_lease on\|off` | claim or release this session's model |
 | `/lease set_lease <provider/model>` | claim that model and move onto it, naming who is pushed off |
 | `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
-| `/lease subagents remote\|local` | whether this session's own box may host children, default remote |
+| `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
 | `/lease status` | every flag, the claim, and the last ranking |
@@ -72,7 +72,7 @@ own turn or one of its children on that server reads busy at once.
 ## Delegation
 
 Every turn carries a live `fleet` section in the system prompt, built from current slot state, so it
-can never advertise a box that is busy. It names the idle boxes, states the own-slot policy, and says
+can never advertise a box that is busy. It names the idle boxes, states where children may run, and says
 what belongs on a slot. The argument is economics, a local read costs nothing while a child costs a whole
 model run, so the steps that have to think go out and free local I/O stays local. One fan-out
 call is cheaper than the local grind it replaces, which is why `fleet_batch` exists.

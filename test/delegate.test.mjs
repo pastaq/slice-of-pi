@@ -240,10 +240,17 @@ async function main() {
   await commands.lease.handler("set_lease on", ctx);
   const leaseNow = (await tools.fleet_status.execute("t", {}, undefined, undefined, ctx)).content[0].text;
   assert.match(leaseNow, /this session claims box_a/, "the case is not vacuous, the lease is armed on box_a, got " + leaseNow.split("\n").find((l) => l.includes("this session claims")));
+  // a leased box is never tasked, and local offers nothing but that box, so nothing may run
   const leasedRun = await tools.fleet_batch.execute("t", { tasks: [{ task: "read one file and report what it holds" }] }, undefined, undefined, ctx);
-  const picked = leasedRun.details?.ran ?? [];
-  assert.ok(picked.length >= 1, "the fan-out still ran somewhere, got " + JSON.stringify(leasedRun.details));
-  assert.ok(!picked.some((r) => r.provider === "box_a"), "a fan-out never lands on the box this session leases, picked " + JSON.stringify(picked));
+  assert.equal(leasedRun.isError, true, "local with the lease live has no box to task, got " + leasedRun.content?.[0]?.text);
+  assert.match(leasedRun.content[0].text, /never tasked/, "the refusal names the rule that applied, got: " + leasedRun.content[0].text);
+  // drop the lease and local becomes real, the box under this session is the only target
+  await commands.lease.handler("set_lease off", ctx);
+  const localRun = await tools.fleet_batch.execute("t", { tasks: [{ task: "read one file" }, { task: "read another file" }] }, undefined, undefined, ctx);
+  const ranLocal = localRun.details?.ran ?? [];
+  assert.ok(ranLocal.length >= 1, "local tasks the box this session stands on, got " + JSON.stringify(localRun.details));
+  assert.ok(ranLocal.every((r) => r.provider === "box_a"), "and nothing else, picked " + JSON.stringify(ranLocal));
+  await commands.lease.handler("set_lease on", ctx);
   opts = freshOpts();
   for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: opts }, ctx);
   assert.match(opts.sections.fleet, /never tasked/, "the doctrine names that box as off limits, got " + opts.sections.fleet);

@@ -119,8 +119,9 @@ cannot be unstored, only rewritten.
 - One fan-out call is cheaper than the local grind it replaces. A pick reserves its box until its child
   finishes, or a batch would stack children on one slot, and tasks past the free capacity are reported as not
   run rather than hidden.
-- Subagents on this session's own box are a human setting, `/lease subagents local`, default `remote`.
-  `allow_own_slot` can only ask, and a disabled setting is enforced.
+- Where children may run is a human setting with three answers, `remote` other boxes only and the default,
+  `local` this box only, `off` no delegation at all. No tool parameter opens it, and `off` answers both tools
+  with one terse line so the work stays local.
 - One physical server is one identity, from live `GET /props` fingerprints plus the tailscale hostname
   contradiction guard, never from provider naming. LAN and tailnet twins fold into one entry, two processes on
   one box stay separate, and self-detection matches on session id because pids collide across hosts.

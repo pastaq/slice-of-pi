@@ -192,17 +192,26 @@ async function main() {
   process.env.SLICE_OF_PI_BIN = new URL("./stub-pi.sh", import.meta.url).pathname;
   await commands.lease.handler("set_lease on", ctx); // lease held on our own model
 
-  // the own slot is a human setting
-  // with it off, a model asking for it must be refused
-  // the child goes elsewhere or nowhere, never onto our GPU because a tool parameter said so
+  // where children may run is a human setting, remote keeps them off this box
+  // no tool parameter opens it, the child goes elsewhere or nowhere
   a.state.busy = true;
   b.state.busy = true; // 1-slot server, occupied by our own turn
   for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx);
-  const blocked = await tools.fleet_subagent.execute("t", { task: "dig around", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
-  assert.equal(blocked.isError, true, "asking for the own slot while the setting is OFF is refused");
-  assert.match(blocked.content[0].text, /allow_own_slot ignored/, "the refusal says why, got: " + blocked.content[0].text);
-  assert.match(blocked.content[0].text, /human decision/, "and points at who owns the decision");
-  assert.equal(Number((await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json()).subagents), 0, "nothing was spawned on our own server");
+  const blocked = await tools.fleet_subagent.execute("t", { task: "dig around", model: "lan_box" }, undefined, undefined, ctx);
+  assert.equal(blocked.isError, true, "this session's own box is refused while the setting is remote");
+  assert.match(blocked.content[0].text, /Subagents is remote/, "the refusal says which rule applied, got: " + blocked.content[0].text);
+  assert.match(blocked.content[0].text, /user sets Subagents/, "and points at who owns the decision");
+  assert.equal(Number((await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json()).subagents), 0, "nothing was tasked");
+
+  // off means no delegation at all, both tools answer one terse line and work stays local
+  await commands.lease.handler("subagents off", ctx);
+  const offSub = await tools.fleet_subagent.execute("t", { task: "dig around" }, undefined, undefined, ctx);
+  assert.equal(offSub.isError, true, "fleet_subagent refuses while Subagents is off");
+  assert.match(offSub.content[0].text, /delegation is off in this session/, "and says why, got: " + offSub.content[0].text);
+  const offBatch = await tools.fleet_batch.execute("t", { tasks: [{ task: "one" }, { task: "two" }] }, undefined, undefined, ctx);
+  assert.equal(offBatch.isError, true, "fleet_batch refuses too");
+  assert.match(offBatch.content[0].text, /delegation is off in this session/, "and the batch says the same thing");
+  await commands.lease.handler("subagents local", ctx); // local means this box only, which is what the cases below need
 
   // enable it the way a human would, the /lease menu is TUI-only and this is the same flag
   // then the own server becomes a legitimate target
@@ -210,7 +219,7 @@ async function main() {
 
   // a leased box is never a dispatch target, including the very box this session leases, because our
   // own turn holds the only slot on a 1-slot server and a child there would queue behind us forever
-  const leasedTarget = await tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
+  const leasedTarget = await tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box" }, undefined, undefined, ctx);
   assert.equal(leasedTarget.isError, true, "the box this session leases refuses a child while the lease is live");
   assert.match(leasedTarget.content[0].text, /never tasked/, "and the refusal says why, got: " + leasedTarget.content[0].text);
 
@@ -220,7 +229,7 @@ async function main() {
   // pinned to our own box, this test is about own-slot attribution
   // not about which box an unpinned dispatch prefers
   // fit preferring the roomier box is asserted in fit.test.mjs
-  const runPromise = tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box", allow_own_slot: true }, undefined, undefined, ctx);
+  const runPromise = tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box" }, undefined, undefined, ctx);
   await sleep(1500);
   const during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
   assert.ok(Number(during.subagents) >= 1, `announcement reports the running child (subagents=${during.subagents})`);
@@ -236,11 +245,11 @@ async function main() {
   // the ownslot alias is gone, subagents is the only spelling, and a stale alias must not silently work
   const aliasFrom = notes.length; // snapshot, do not clear, earlier notes are asserted later
   const beforeAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
-  assert.match(beforeAlias.content[0].text, /subagents: local\+remote/, "fleet_status reports the flag before the alias attempt");
+  assert.match(beforeAlias.content[0].text, /subagents: local \u2014/, "fleet_status reports the flag before the alias attempt");
   await commands.lease.handler("ownslot off", ctx);
   assert.match(notes.slice(aliasFrom).join(" | "), /takes set_lease \| subagents/, "ownslot is refused as an unknown argument");
   const afterAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
-  assert.match(afterAlias.content[0].text, /subagents: local\+remote/, "and the refusal changed nothing");
+  assert.match(afterAlias.content[0].text, /subagents: local \u2014/, "and the refusal changed nothing");
   await commands.lease.handler("subagents remote", ctx); // turn it off the only way that exists
 
   a.state.busy = false;

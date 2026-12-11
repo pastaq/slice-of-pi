@@ -126,7 +126,7 @@ async function parent() {
   t("A sees B's claim", a.includes("claims (1)") && a.includes("testprov/m2") && a.includes("mock session B"));
   t("B sees A's claim", b.includes("claims (1)") && b.includes("testprov/m1") && b.includes("mock session A"));
   t("selecting B's key was refused outright", a.includes("is claimed") && a.includes("reverted to testprov/m1"));
-  t("session flags persist with ownSlot field", a.includes('slice-of-pi-lease') && a.includes('"ownSlot":false'));
+  t("session flags persist a subagents field", a.includes('slice-of-pi-lease') && a.includes('"subagents":"remote"'));
   t("selection of B's key bounced", a.includes("testprov/m2 is claimed") && a.includes("reverted to testprov/m1") && a.includes("SET testprov/m1"));
 
   // A's deliberate takeover, which it performs after the first round of checks

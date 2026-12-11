@@ -235,7 +235,11 @@ export default function (pi: ExtensionAPI) {
   const QUEUE_CAP = 20;
 
   let leasingEnabled = false; // lease flag from /lease, persisted per session
-  let ownSlot = false; // own-slot subagent flag from /lease, persisted per session, default off
+  // where this session's children may run, the same three words as the /lease row and /lease status
+  type SubagentMode = "remote" | "local" | "off";
+  let subagentMode: SubagentMode = "remote";
+  // a session entry written before the tri-state existed carries no valid answer, so it starts off
+  let legacySubagents = false;
   let heldKey: string | undefined; // key we claim while leasingEnabled
   let heldProvider: string | undefined; // provider name we claim through, for fingerprint publishing
   let heldModelId: string | undefined; // model id of the claim, so the key survives a registry refresh
@@ -1057,7 +1061,7 @@ export default function (pi: ExtensionAPI) {
 
   // where this session's subagents may run, the same words as the /lease row and /lease status
   function subagentText(): string {
-    return `subagents: ${ownSlot ? "local+remote" : "remote"}`;
+    return `subagents: ${subagentMode}`;
   }
 
   function renderWidget() {
@@ -1130,15 +1134,30 @@ export default function (pi: ExtensionAPI) {
     return fleetModelsDeduped().find((m) => modelKey(m) === key);
   }
 
+  // the key this session stands on, a llama.cpp server holds one model at a time
+  function ownModelKey(): string {
+    return ctxRef?.model ? modelKey(ctxRef.model) : leasingEnabled ? heldKey ?? "" : "";
+  }
+
+  // remote excludes this box, local offers nothing but this box, off has no candidates at all
+  function candidatesFor(mode: SubagentMode): Candidate[] {
+    if (mode === "off") return [];
+    const all = buildCandidates(mode === "local");
+    return mode === "local" ? all.filter((c) => c.key === ownModelKey()) : all;
+  }
+
   // the slots a child could actually land on now, exclusions stay out so no path offers a busy or claimed box
   function freeCandidates(cls: TaskClass, reserved: Set<string> = new Set()): Candidate[] {
-    return rankCandidates(buildCandidates(ownSlot), cls).filter((c) => !c.exclude && !reserved.has(c.key));
+    return rankCandidates(candidatesFor(subagentMode), cls).filter((c) => !c.exclude && !reserved.has(c.key));
   }
 
   // a system prompt section is the only lever that reliably changes what a model volunteers to do
   // it is rebuilt every turn from live slot state, so it can never advertise a box that is busy
   function doctrineText(): string {
     if (!fleetModels().length) return ""; // no llama.cpp fleet in this session's models file, nothing to say
+    if (subagentMode === "off") {
+      return "Delegation is off in this session, /lease subagents off. fleet_subagent and fleet_batch will refuse, so do the work yourself and do not offer to delegate. fleet_status still reads the fleet.";
+    }
     const usable = freeCandidates("code");
     const lines: string[] = [];
     lines.push("Fleet capacity is yours to spend, and using it is the default rather than a favour.");
@@ -1156,8 +1175,8 @@ export default function (pi: ExtensionAPI) {
     }
     if (leasingEnabled && heldKey && !leaseExpired) {
       lines.push(`Policy, ${boxNameOf(heldKey)} is leased to this session and is never tasked, a 1-slot server cannot serve our turn and a child at once, so children go to the rest of the fleet.`);
-    } else if (ownSlot) {
-      lines.push("Policy, children may also run on this session's own box between your turns.");
+    } else if (subagentMode === "local") {
+      lines.push("Policy, children run on this session's own box only, dispatch is detached so a child starts once your turn releases the slot.");
     } else {
       lines.push("Policy, children never run on this session's own box, keep them on the rest of the fleet.");
     }
@@ -1240,7 +1259,7 @@ export default function (pi: ExtensionAPI) {
     const ctx = ctxRef;
     if (!ctx) return;
     const klass: TaskClass = "code"; // no task text, what a general dispatch wants
-    const best = rankCandidates(buildCandidates(ownSlot), klass)[0];
+    const best = rankCandidates(candidatesFor(subagentMode), klass)[0];
     lastRank = { at: Date.now(), trigger, klass, best };
     safeNotify(
       ctx,
@@ -1632,19 +1651,37 @@ export default function (pi: ExtensionAPI) {
         description: 'What the task needs from the remote model. "auto" (default) infers from the task text. reasoning → biggest/best-quant model wins; research/light → fastest idle slot wins; code/writing balance both. Locality: LAN slots outrank tailnet slots, weighted more for interactive/light tasks.',
       },
       model: { type: "string", description: "Pin a fleet model (provider, provider/id, or name substring). Must be idle and unclaimed." },
-      allow_own_slot: {
-        type: "boolean",
-        description:
-          "Ask for this session's own model/server as the target. This is a HUMAN policy flag (the \"Subagents\" row in /lease, default remote) and you cannot open it: if the setting is off the flag is ignored and the result says so. Our llama.cpp servers are 1-slot, so an own-slot child evicts your prefix cache and your next turn re-prefills the conversation — never a speed win. If the setting is off and every remote slot is busy, do the work yourself or ask the user to enable it; do not set this hoping to get past the setting.",
-      },
       cwd: { type: "string", description: "Working directory for the subagent (default: this session's cwd)" },
       timeout: { type: "number", description: "Timeout in seconds (default 600)" },
     },
   };
 
+  // does a human or model name point at the box this session stands on, names fold through every spelling
+  function pinNamesOwnBox(pin: string): boolean {
+    const own = ownModelKey();
+    if (!own || !pin) return false;
+    const want = pin.toLowerCase();
+    const id = own.slice(0, own.indexOf("/") > 0 ? own.indexOf("/") : own.length);
+    const names = [id, nameById.get(id) ?? id];
+    for (const [prov, pid] of idByProvider) if (pid === id) names.push(prov);
+    for (const m of fleetModels()) if (modelKey(m) === own && m.name) names.push(m.name);
+    return names.some((n) => String(n).toLowerCase().includes(want));
+  }
+
+  // why nothing was usable, in the words of the setting that excluded it
+  function modeNote(pin?: string): string {
+    if (subagentMode === "remote" && pin && pinNamesOwnBox(pin)) {
+      return "\n\n(this box is this session's own and Subagents is remote, so it is never tasked. The user sets Subagents in /lease.)";
+    }
+    if (subagentMode === "local" && leasingEnabled && heldKey && !leaseExpired) {
+      return "\n\n(Subagents is local, so only this session's box may be tasked, and that box is leased to this session and never tasked. Turn the lease off or set Subagents remote in /lease.)";
+    }
+    return "";
+  }
+
   // best performance for the task class plus locality wins, and the full ranking comes back so callers can explain why nothing was usable
-  function pickIdleSlot(pin?: string, taskClass: TaskClass = "code", includeOwn = false): { model: { provider: string; id: string } | undefined; ranked: RankedCandidate[]; chosen?: RankedCandidate } {
-    let cands = buildCandidates(includeOwn);
+  function pickIdleSlot(pin?: string, taskClass: TaskClass = "code"): { model: { provider: string; id: string } | undefined; ranked: RankedCandidate[]; chosen?: RankedCandidate } {
+    let cands = candidatesFor(subagentMode);
     if (pin) {
       // a pin is a human name like gpu-a or gpu-a_vpn, while candidate keys carry the content-hash server id
       // match every address name that folds into the candidate's server, so either spelling finds the one entry
@@ -1761,7 +1798,13 @@ export default function (pi: ExtensionAPI) {
       // show our own server too, with the own-slot flag on it is a legitimate target
       // rankLine spells out its price of queueing behind your turn and evicting your prefix cache, so the choice is informed
       lines.push(
-        `subagents: ${ownSlot ? "local+remote — this session's own server is a valid target" : "remote — human setting, subagents run on other machines only, allow_own_slot cannot open this and only the user sets it in /lease"}`,
+      `subagents: ${subagentMode} — ${
+        subagentMode === "local"
+          ? "this session's own server is the only target, dispatch is detached so a child starts when this turn releases the slot"
+          : subagentMode === "off"
+            ? "delegation is disabled, fleet_subagent and fleet_batch will refuse, and the model works locally"
+            : "human setting, children run on other machines only and never on this session's own server"
+      }`
       );
       if (parked) lines.push(`parked: pushed off ${displayKey(parked.key)} by ${parked.short}, no fleet box was free, staying there as a guest until one frees, and its prompts are held back, nothing is sent while parked`);
       lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
@@ -1791,7 +1834,7 @@ export default function (pi: ExtensionAPI) {
         "Keep for yourself the work that needs this conversation, the decisions, the edits, the judgement about what the user asked, and anything you would have to re-explain at the cost of your own context.",
         "The child does NOT see this conversation, so make each task self-contained with explicit files, a goal, and the shape of the answer you want.",
         "Synthesize what comes back instead of forwarding a child's conclusions, and when nothing is free say the fleet is busy rather than retrying in a loop.",
-        'Running a child on this session\'s own box is a human decision, it happens only when "Subagents" is set to local+remote in /lease. allow_own_slot may ask and cannot open that setting, and on a 1-slot server it evicts this session\'s prefix cache, so it is context hygiene and never a speed win.',
+        "Where children may run is a human decision in the Subagents row of /lease, remote means other boxes only, local means this box only, off means no delegation at all.",
       ].join(" "),
     promptSnippet: "delegate self-contained or parallel work to idle cluster machines via fleet_subagent, prefer it over local grinding",
     promptGuidelines: [
@@ -1801,26 +1844,27 @@ export default function (pi: ExtensionAPI) {
       "Call fleet_status if you do not know what is idle right now, but do not poll it repeatedly, fleet_subagent picks the box itself.",
       "Make each task self-contained and give independent calls distinct scopes or perspectives, a child never sees this conversation.",
       "Synthesize results yourself rather than reporting a child's opinion as fact.",
-      'If nothing is idle, say the fleet is busy and do the work yourself or ask the user to set "Subagents" to local+remote in /lease. Do not pass allow_own_slot to get past that setting, it is the human\'s GPU policy and a disabled setting is enforced, not advisory.',
+      "If nothing is idle, say the fleet is busy and do the work yourself, the Subagents row is a human setting and you do not change it.",
     ],
     parameters: subagentSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       ctxRef = ctx;
       const cls: TaskClass = params.task_class && params.task_class !== "auto" ? (params.task_class as TaskClass) : classifyTaskText(params.task);
-      // the own slot is a human policy call in /lease, default off
-      // the model's allow_own_slot can be ignored but never honoured on top of a disabled setting, and the result says so
-      const blockedOwnAsk = params.allow_own_slot === true && !ownSlot;
-      const ownNote = blockedOwnAsk
-        ? "\n\n(allow_own_slot ignored: this session's /lease Subagents setting is remote. That is a human decision — the user sets it to local+remote; you cannot.)"
-        : "";
-      const { model, ranked, chosen } = pickIdleSlot(params.model, cls, ownSlot);
+      if (subagentMode === "off") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "delegation is off in this session, the Subagents row of /lease is a human setting, do this locally" }],
+          details: undefined,
+        };
+      }
+      const { model, ranked, chosen } = pickIdleSlot(params.model, cls);
       if (!model) {
         const head = params.model
           ? `no idle/unclaimed candidate matches "${params.model}" for task class "${cls}"`
           : `no fleet slot is idle and unclaimed right now (task class "${cls}")`;
         return {
           isError: true,
-          content: [{ type: "text", text: [head + ":", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n") + ownNote }],
+          content: [{ type: "text", text: [head + ":", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n") + modeNote(params.model) }],
           details: undefined,
         };
       }
@@ -1831,11 +1875,11 @@ export default function (pi: ExtensionAPI) {
         const r = await runSubagent(model, params.task, params.cwd || ctx.cwd, (params.timeout ?? 600) * 1000, onUpdate, signal, childSid);
         const own = ctxRef?.model ? modelKey(ctxRef.model) === modelKey(model) : false; // canonical form, so twins match too
         const caveat = own
-          ? "\n\n(note: ran on your own 1-slot server between your turns — that evicted your prefix cache; your next turn re-prefills the conversation. /lease Subagents is set to local+remote in this session, so this was allowed; turn it off in /lease if you do not want it.)"
+          ? "\n\n(note: ran on this session's own server, which serves one request at a time, so your next turn re-reads its prefix cache)"
           : "";
         return {
           isError: r.code !== 0,
-          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}${ownNote}` }],
+          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}` }],
           details: { provider: model.provider, model: model.id, cwd: params.cwd || ctx.cwd, exit: r.code, taskClass: cls, score: chosen?.score, locality: chosen?.kind },
         };
       } catch (e) {
@@ -1860,7 +1904,7 @@ export default function (pi: ExtensionAPI) {
         "Give 1 to 8 tasks, each self-contained with explicit files, a goal, and the shape of the answer, since a child never sees this conversation.",
         "Give each task a distinct scope, two tasks reading the same thing is one task.",
         "Tasks past the free capacity come back as not run, and another call finishes them.",
-        "Nothing runs on this session's own box unless the human set Subagents to local+remote.",
+        "Nothing runs on this session's own box unless the Subagents row of /lease is set to local.",
         "Synthesize what comes back, a child's conclusion is not a fact until you have checked it.",
       ].join(" "),
     promptSnippet: "fan a set of independent tasks out to the fleet in one call via fleet_batch instead of grinding many local tool calls",
@@ -1873,13 +1917,20 @@ export default function (pi: ExtensionAPI) {
     parameters: batchSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       ctxRef = ctx;
+      if (subagentMode === "off") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "delegation is off in this session, the Subagents row of /lease is a human setting, do this locally" }],
+          details: undefined,
+        };
+      }
       const tasks = (params.tasks ?? []) as Array<{ task: string; cwd?: string; timeout?: number; task_class?: string }>;
       // picks run one at a time so each child lands on a different box, then they all run together
       const picked: Array<{ model: Model; key: string; q: (typeof tasks)[number]; cls: TaskClass }> = [];
       const skipped: Array<(typeof tasks)[number]> = [];
       for (const q of tasks) {
         const cls: TaskClass = q.task_class && q.task_class !== "auto" ? (q.task_class as TaskClass) : classifyTaskText(q.task);
-        const { model, chosen } = pickIdleSlot(undefined, cls, ownSlot);
+        const { model, chosen } = pickIdleSlot(undefined, cls);
         if (!model || !chosen) {
           skipped.push(q);
           continue;
@@ -1890,7 +1941,7 @@ export default function (pi: ExtensionAPI) {
       if (!picked.length) {
         return {
           isError: true,
-          content: [{ type: "text", text: `nothing is free for a fan-out of ${tasks.length} task(s), the fleet is saturated or unreachable, do it yourself or say the fleet is busy` }],
+          content: [{ type: "text", text: `nothing is free for a fan-out of ${tasks.length} task(s), do it yourself or say the fleet is busy${modeNote()}` }],
           details: undefined,
         };
       }
@@ -1911,14 +1962,17 @@ export default function (pi: ExtensionAPI) {
       try {
         const results = await Promise.all(picked.map((p, i) => runOne(p.model, p.key, p.q, p.cls, i)));
         const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "killed"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
-        if (skipped.length) blocks.push(`not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${q.task.slice(0, 200)}`).join("\n")}`);
+        if (skipped.length)
+          blocks.push(
+            `not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${q.task.slice(0, 200)}`).join("\n")}` + modeNote(),
+          );
         return {
           isError: results.some((r) => r.err),
           content: [{ type: "text", text: `${results.length} task(s) ran in parallel, ${skipped.length} not run\n\n${blocks.join("\n\n---\n\n")}` }],
           details: {
             ran: results.map((r) => ({ provider: r.m.provider, model: r.m.id, exit: r.code, taskClass: r.cls })),
             notRun: skipped.length,
-            ownSlotAllowed: ownSlot,
+            subagents: subagentMode,
           },
         };
       } finally {
@@ -1934,7 +1988,7 @@ export default function (pi: ExtensionAPI) {
   function persistFlags(): void {
     pi.appendEntry(entryType("lease"), {
       enabled: leasingEnabled,
-      ownSlot,
+      subagents: subagentMode,
       autoRelease,
       leaseIdleMin: Math.round(leaseIdleMs / 60_000),
     });
@@ -2133,11 +2187,14 @@ export default function (pi: ExtensionAPI) {
     renderWidget();
   }
 
-  // the subagents row in words, local lets this box run them too, remote keeps them off it
-  function subagentFlagFrom(arg: string, current: boolean): boolean {
-    if (arg === "local" || arg === "local+remote") return true;
-    if (arg === "remote") return false;
-    return nextFlag(arg, current);
+  // the subagents row in words, remote, local or off, and no ownslot alias to remember
+  function subagentModeFrom(arg: string, current: SubagentMode): SubagentMode {
+    if (arg === "remote" || arg === "local" || arg === "off") return arg;
+    return nextMode(current);
+  }
+
+  function nextMode(current: SubagentMode): SubagentMode {
+    return current === "remote" ? "local" : current === "local" ? "off" : "remote";
   }
 
   // every /lease flag takes the same argument shape, on, off, or bare to toggle
@@ -2147,11 +2204,18 @@ export default function (pi: ExtensionAPI) {
     return !current;
   }
 
-  function setOwnSlotFor(ctx: ExtensionCommandContext, on: boolean): void {
-    ownSlot = on;
+  function setSubagentModeFor(ctx: ExtensionCommandContext, mode: SubagentMode): void {
+    subagentMode = mode;
+    legacySubagents = false;
     persistFlags();
     ctx.ui.notify(
-      `slice-of-pi: ${subagentText()} — ${ownSlot ? "fleet_subagent may fall back to this session's server when nothing remote is free" : "subagents run on other fleet slots only"}`,
+      `slice-of-pi: ${subagentText()} — ${
+        mode === "local"
+          ? "children run on this session's own box only, detached so a child starts once your turn releases the slot"
+          : mode === "off"
+            ? "no delegation, fleet_subagent and fleet_batch will refuse and the work stays local"
+            : "children run on other boxes only, never this session's own"
+      }`,
       "info",
     );
     renderWidget();
@@ -2197,8 +2261,8 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (which === "subagents") {
-          // the row in words, local or remote, and there is no ownslot alias to remember
-          setOwnSlotFor(ctx, subagentFlagFrom(lower, ownSlot));
+          // the row in words, remote, local or off, and there is no ownslot alias to remember
+          setSubagentModeFor(ctx, subagentModeFrom(lower, subagentMode));
           return;
         }
         if (which === "autolease") {
@@ -2283,8 +2347,8 @@ export default function (pi: ExtensionAPI) {
           {
             id: "subagents",
             label: "Subagents · where they may run",
-            currentValue: ownSlot ? "local+remote" : "remote",
-            values: ["remote", "local+remote"],
+            currentValue: subagentMode,
+            values: ["remote", "local", "off"],
           },
           { id: "autolease", label: "Auto-release lease · idle box goes back", currentValue: autoRelease ? "on" : "off", values: ["on", "off"] },
           {
@@ -2320,7 +2384,7 @@ export default function (pi: ExtensionAPI) {
                 if (item) item.currentValue = r.code === "off-network" ? theme.fg("dim", NOT_AVAILABLE) : "disabled";
               }
             } else if (id === "subagents") {
-              setOwnSlotFor(ctx, newValue === "local+remote");
+              setSubagentModeFor(ctx, newValue as SubagentMode);
             } else if (id === "autolease") {
               setAutoReleaseFor(ctx, on);
             } else if (id === "idle") {
@@ -2365,7 +2429,13 @@ export default function (pi: ExtensionAPI) {
         `${leaseText()}${heldKey ? ` — ${claim}` : ""}`,
         `auto-release: ${autoRelease ? `on — a lease unused for ${minsOf(leaseIdleMs)} goes back` : "off — held until released"}`,
         `queue: ${queue.length ? `${queue.filter((q) => q.status === "queued").length} waiting, ${queueActive} running, ${queue.filter((q) => q.status !== "queued").length} finished` : "empty"}`,
-        `${subagentText()} — ${ownSlot ? "this session's server is a valid target" : "fleet_subagent's allow_own_slot cannot open this setting"}`,
+        `${subagentText()} — ${
+          subagentMode === "local"
+            ? "this session's server is the only target, detached dispatch releases the slot first"
+            : subagentMode === "off"
+              ? "no delegation, /lease subagents remote or local reopens it"
+              : "other boxes only, and no model flag can open this session's server"
+        }`,
         ...(parked
           ? [
               `parked on ${displayKey(parked.key)} — leased by ${parked.short}, nothing of ours runs there, moves itself when a box frees`,
@@ -2381,7 +2451,7 @@ export default function (pi: ExtensionAPI) {
   // so a /lease dispatch is a real subagent, counted in the widget, attributed to us, and use of a lease on that box
   async function dispatchSubagent(ctx: ExtensionCommandContext, task: string): Promise<void> {
     const cls = classifyTaskText(task);
-    const { model, ranked, chosen } = pickIdleSlot(undefined, cls, ownSlot);
+    const { model, ranked, chosen } = pickIdleSlot(undefined, cls);
     if (!model) {
       ctx.ui.notify(["slice-of-pi: no fleet slot is idle and unclaimed:", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n"), "error");
       return;
@@ -2561,7 +2631,7 @@ ${r.text}`,
       if (leasingEnabled && heldKey) lines.push(leaseExpired ? `  you idle-released ${displayKey(heldKey)} (free until you use it again)` : `  you claim ${displayKey(heldKey)}`);
       lines.push("");
       lines.push(`ranking${text ? ` for "${text}"` : ""} \u2192 task class "${klass}":`);
-      lines.push(...rankSection(klass, 12, ownSlot));
+      lines.push(...rankSection(klass, 12, true));
       // where this conversation would land if it had to move, by eviction or a manual /models move, ranked by fit of capacity, sameness and quality
       // availability is the gate, so an idle weaker box outranks a busy perfect one
       const fitRanked = rankForFit(buildCandidates(false), "code");
@@ -2570,7 +2640,7 @@ ${r.text}`,
       lines.push(
         ...fitRanked.slice(0, 8).map((r) => `  ${r.exclude ? " -" : `#${fitUsable.indexOf(r) + 1}`} ${rankLine(r)}`),
       );
-      lastRank = { at: Date.now(), trigger: text ? `"/rank ${text}"` : "/rank", klass, best: rankCandidates(buildCandidates(ownSlot), klass)[0] };
+      lastRank = { at: Date.now(), trigger: text ? `"/rank ${text}"` : "/rank", klass, best: rankCandidates(buildCandidates(true), klass)[0] };
       ctx.ui.notify(lines.join("\n"), "info");
     },
   });
@@ -2604,7 +2674,9 @@ ${r.text}`,
       for (const e of ctx.sessionManager.getEntries() as any[]) {
         if (e?.type === "custom" && isEntryType(e?.customType, "lease")) {
           leasingEnabled = e?.data?.enabled === true;
-          ownSlot = e?.data?.ownSlot === true;
+          const stored = e?.data?.subagents;
+          subagentMode = stored === "remote" || stored === "local" || stored === "off" ? stored : "off";
+          if (stored === undefined && typeof e?.data?.ownSlot === "boolean") legacySubagents = true;
           // sessions written before auto-release existed default to on
           autoRelease = e?.data?.autoRelease !== false;
           // an env override is tuning or test intent and outranks the persisted choice
@@ -2612,6 +2684,13 @@ ${r.text}`,
             ? Number(envOf("LEASE_IDLE_MS"))
             : snapLeaseIdleMin(e?.data?.leaseIdleMin ?? cfg.leaseIdleMs / 60_000) * 60_000;
         }
+      if (legacySubagents) {
+        safeNotify(
+          ctx,
+          "slice-of-pi: subagents: off. The stored own-slot setting no longer exists and no new state means the same thing, choose remote or local in /lease.",
+          "info",
+        );
+      }
       }
     } catch {
       /* best effort */

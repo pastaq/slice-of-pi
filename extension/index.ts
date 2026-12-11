@@ -1529,6 +1529,7 @@ export default function (pi: ExtensionAPI) {
         safeNotify(ctx, `slice-of-pi: compaction is still queued behind the holder on that 1-slot server — migrating now; run /compact afterwards if you want it tighter`, "warning");
         finish(" (compaction left queued)");
       }, EVICT_COMPACT_WAIT_MS);
+      watchdog.unref?.();
       ctx.compact({
         customInstructions:
           "Summarise the working state so it survives a switch to a different model: the goal, decisions and why, file paths and identifiers touched, commands run with their results, and open questions. Keep paths, identifiers and error strings verbatim.",

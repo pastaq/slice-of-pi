@@ -226,11 +226,26 @@ async function main() {
 
   // 9, one fan-out call covers many steps and never puts two children on one box
   const batch = await tools.fleet_batch.execute("t", { tasks: [{ task: "summarise file one" }, { task: "summarise file two" }, { task: "summarise file three" }] }, undefined, undefined, ctx);
-  const ran = batch.details?.ran ?? [];
-  assert.ok(ran.length >= 1, "the batch ran what it could, got " + JSON.stringify(batch.details));
-  assert.equal(new Set(ran.map((r) => `${r.provider}/${r.model}`)).size, ran.length, "each child got its own box");
-  assert.match(batch.content[0].text, /ran in parallel/, "it says the work ran together");
-  if (ran.length < 3) assert.match(batch.content[0].text, /not run for want of a free slot/, "and admits what it could not place");
+  const dispatched = batch.details?.dispatched ?? [];
+  assert.ok(dispatched.length >= 1, "the batch dispatched what it could, got " + JSON.stringify(batch.details));
+  assert.ok(dispatched.every((d) => d.jobId), "every dispatch reports a job id");
+  assert.equal(new Set(dispatched.map((d) => `${d.provider}/${d.model}`)).size, dispatched.length, "each child got its own box");
+  assert.match(batch.content[0].text, /dispatched/, "it says the work went out rather than finished");
+  const beforeFollow = sent.length;
+  const untilBatch = Date.now() + 24000;
+  while (sent.length < beforeFollow + dispatched.length && Date.now() < untilBatch) await sleep(400);
+  assert.ok(sent.length >= beforeFollow + dispatched.length, "the children report themselves as follow-ups");
+  assert.match(sent.at(-1).customType ?? "", /fleet-child-result/, "and the follow-ups carry child results");
+
+  // wait true brings the answers back inside the call, which is what wait is for
+  const waitedBatch = await tools.fleet_batch.execute(
+    "t",
+    { wait: true, tasks: [{ task: "summarise one file" }, { task: "summarise another file" }] },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(waitedBatch.content[0].text, /ran in parallel/, "a waited fan-out reports what ran together, got " + waitedBatch.content[0].text);
 
   // 10, a box this session leases is never tasked, and the doctrine says so before a model has to ask
   // the lease follows the box this session stands on, so stand on a claimable one rather than the cloud
@@ -247,9 +262,9 @@ async function main() {
   // drop the lease and local becomes real, the box under this session is the only target
   await commands.lease.handler("set_lease off", ctx);
   const localRun = await tools.fleet_batch.execute("t", { tasks: [{ task: "read one file" }, { task: "read another file" }] }, undefined, undefined, ctx);
-  const ranLocal = localRun.details?.ran ?? [];
-  assert.ok(ranLocal.length >= 1, "local tasks the box this session stands on, got " + JSON.stringify(localRun.details));
-  assert.ok(ranLocal.every((r) => r.provider === "box_a"), "and nothing else, picked " + JSON.stringify(ranLocal));
+  const wentLocal = localRun.details?.dispatched ?? [];
+  assert.ok(wentLocal.length >= 1, "local tasks the box this session stands on, got " + JSON.stringify(localRun.details));
+  assert.ok(wentLocal.every((d) => d.provider === "box_a"), "and nothing else, dispatched " + JSON.stringify(wentLocal));
   await commands.lease.handler("set_lease on", ctx);
   opts = freshOpts();
   for (const fn of handlers["before_agent_start"] ?? []) await fn({ messageType: "user", prompt: "x", systemPrompt: "base", systemPromptOptions: opts }, ctx);

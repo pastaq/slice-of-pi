@@ -224,7 +224,6 @@ export default function (pi: ExtensionAPI) {
   let server: http.Server | undefined;
   let myPort: number | undefined;
   let reverting = false;
-  let subagentCount = 0;
 
   // HUMAN QUEUE, work the human wrote, started by the plugin the moment a slot frees
   // the tasks come from a person, so nothing spends a GPU on a guess, and nothing runs again after a restart
@@ -388,7 +387,7 @@ export default function (pi: ExtensionAPI) {
       leaseActiveAt: leasingEnabled && heldKey ? lastLeaseUseAt : null,
       leaseIdleMs: leasingEnabled && heldKey && autoRelease ? leaseIdleMs : null,
       leaseExpired: leasingEnabled ? leaseExpired : false,
-      subagents: subagentCount,
+      subagents: childKeys.size,
       // our children claim nothing, but a peer that sees one must know it is ours and not a rival holder
       childSids: [...childKeys.keys()],
       ts: new Date().toISOString(),
@@ -1112,8 +1111,7 @@ export default function (pi: ExtensionAPI) {
     parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
     const waiting = queue.filter((q) => q.status === "queued").length;
     if (waiting || queueActive) parts.push(`queue: ${waiting} waiting${queueActive ? `, ${queueActive} running` : ""}`);
-    if (subagentCount) parts.push(`${subagentCount} subagent(s)`);
-    else if (childKeys.size) parts.push(`${childKeys.size} child(ren)`);
+    if (childKeys.size) parts.push(`${childKeys.size} subagent(s)`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
     ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
   }
@@ -1167,6 +1165,7 @@ export default function (pi: ExtensionAPI) {
       lines.push("Keep for yourself the decisions, the edits, and anything that needs this conversation, since a child never sees it and must be told everything.");
       lines.push("Independent steps go out together. One fleet_batch call fans a list of tasks across several boxes at once and costs a single tool call where the same job done locally costs twenty of them and a chunk of your context window, so reach for it before reading a list of files one at a time, and use fleet_subagent when there is only the one step.");
       lines.push("Not delegating has a cost you are paying now, your own context window is the scarce resource and a free box elsewhere is capacity you own and are not using.");
+      lines.push("Dispatch is detached, the call returns a job id and the finished child reports itself as a follow-up, so you keep working. Set wait true only when the answer must arrive inside the call, and fleet_results prints what is in flight.");
     } else if (![...slots.values()].some((sv) => sv.state === "idle" || sv.state === "busy")) {
       // an empty slot map is a session that has not polled yet, saying "busy" would send the model to work locally for nothing
       lines.push("Slot state is not polled yet in this session. Do not offer to delegate, call fleet_status first and read what is actually free.");
@@ -1211,13 +1210,13 @@ export default function (pi: ExtensionAPI) {
       next.key = free.key;
       next.note = `running on ${free.key}`;
       const childSid = `${self.sessionId}-queue-${next.id}-${Date.now().toString(36)}`;
-      void runSubagent(model, next.task, next.cwd, 1_800_000, undefined, undefined, childSid)
+      void startChild(model, next.task, next.cwd, next.cls, childSid).done
         .then((r) => {
           next.status = r.code === 0 ? "done" : "failed";
-          next.note = `exit ${r.code ?? "killed"} on ${model.provider}/${model.id}`;
+          next.note = `exit ${r.code ?? "ended"} on ${model.provider}/${model.id}`;
           pi.sendMessage({
             customType: "fleet-queue-result",
-            content: `[queued task #${next.id} · ${model.provider}/${model.id} · class ${next.cls} · exit ${r.code ?? "killed"}]\n\n${r.text.slice(0, 20000)}`,
+            content: `[queued task #${next.id} · ${model.provider}/${model.id} · class ${next.cls} · exit ${r.code ?? "ended"}]\n\n${r.text.slice(0, 20000)}`,
             display: true,
           });
         })
@@ -1615,6 +1614,10 @@ export default function (pi: ExtensionAPI) {
     required: ["tasks"],
     additionalProperties: false,
     properties: {
+      wait: {
+        type: "boolean",
+        description: "Set true only when every answer is needed inside this call, default false, results arrive as follow-ups",
+      },
       tasks: {
         type: "array",
         minItems: 1,
@@ -1627,7 +1630,7 @@ export default function (pi: ExtensionAPI) {
           properties: {
             task: { type: "string", description: "One focused, self-contained task, a child never sees this conversation" },
             cwd: { type: "string", description: "Working directory for this task (default: this session's cwd)" },
-            timeout: { type: "number", description: "Timeout in seconds for this task (default 600)" },
+            wait_seconds: { type: "number", description: "With wait true, seconds to keep waiting for this task before releasing it (default 600), the task keeps running" },
             task_class: {
               type: "string",
               enum: ["auto", "reasoning", "code", "research", "writing", "light"],
@@ -1652,7 +1655,14 @@ export default function (pi: ExtensionAPI) {
       },
       model: { type: "string", description: "Pin a fleet model (provider, provider/id, or name substring). Must be idle and unclaimed." },
       cwd: { type: "string", description: "Working directory for the subagent (default: this session's cwd)" },
-      timeout: { type: "number", description: "Timeout in seconds (default 600)" },
+      wait: {
+        type: "boolean",
+        description: "Set true only when the answer is needed inside this call, default false. A child runs either way, and results arrive as a follow-up.",
+      },
+      wait_seconds: {
+        type: "number",
+        description: "With wait true, how long to keep waiting before releasing the call (default 600). Releasing never stops the child, it reports itself when done.",
+      },
     },
   };
 
@@ -1701,55 +1711,175 @@ export default function (pi: ExtensionAPI) {
     return { model, ranked, chosen };
   }
 
-  function runSubagent(model: { provider: string; id: string }, task: string, cwd: string, timeoutMs: number, onUpdate?: (r: { content: { type: "text"; text: string }[]; details: unknown }) => void, signal?: AbortSignal, childSid?: string) {
-    return new Promise<{ text: string; code: number | null; killed: boolean }>((resolveP, reject) => {
-      const bin = envOf("BIN") || "pi";
-      // register the child before it starts, since its whole purpose on our own slot is GPU work on the key we lease
-      // a peer must be able to see through childSids that it is ours and not a competing holder
-      const childKey = `${identityOf(model.provider)}/${model.id}`;
-      const onHeld = !!heldKey && childKey === heldKey;
-      if (childSid) childKeys.set(childSid, childKey);
-      // a child on the leased box is use of it, so the lease must not idle-release out from under its own running work
-      if (onHeld) noteLeaseUse();
-      const release = () => {
-        if (childSid) childKeys.delete(childSid);
-        if (onHeld) noteLeaseUse(); // the work finished on our box, recently
-      };
+  // one child, owned by this plugin rather than by the turn that started it
+  // nothing here kills a child, a request already in flight on a shared box must finish on its own terms,
+  // and a turn that is aborted or steered must not take GPU work with it
+  type ChildJob = {
+    id: string;
+    provider: string;
+    modelId: string;
+    key: string;
+    task: string;
+    cwd: string;
+    cls: TaskClass;
+    startedAt: number;
+    finishedAt?: number;
+    out: string;
+    err: string;
+    code: number | null;
+    status: "running" | "done";
+    detached: boolean;
+  };
+  const childJobs = new Map<string, ChildJob>();
+
+  function startChild(
+    model: { provider: string; id: string },
+    task: string,
+    cwd: string,
+    cls: TaskClass,
+    childSid: string,
+    onUpdate?: (r: { content: { type: "text"; text: string }[]; details: unknown }) => void,
+  ): { job: ChildJob; done: Promise<{ text: string; code: number | null }> } {
+    const bin = envOf("BIN") || "pi";
+    const key = `${identityOf(model.provider)}/${model.id}`;
+    const onHeld = !!heldKey && key === heldKey;
+    // register before it starts, a peer must see through childSids that this child is ours and not a rival holder
+    childKeys.set(childSid, key);
+    // a child on the leased box is use of it, so the lease must not idle-release under its own running work
+    if (onHeld) noteLeaseUse();
+    const job: ChildJob = {
+      id: childSid,
+      provider: model.provider,
+      modelId: model.id,
+      key,
+      task,
+      cwd,
+      cls,
+      startedAt: Date.now(),
+      out: "",
+      err: "",
+      code: null,
+      status: "running",
+      detached: false,
+    };
+    childJobs.set(job.id, job);
+    const done = new Promise<{ text: string; code: number | null }>((resolveP, reject) => {
       const child = spawn(bin, ["-p", "--no-session", "--no-extensions", "--model", `${model.provider}/${model.id}`, "--", task], {
         cwd,
-        signal,
-        // a child that ever announces itself carries our lineage, so peers can attribute it to this session
+        // a child that announces itself carries our lineage, so peers attribute it to this session
         env: process.env,
       });
-      let out = "";
-      let err = "";
       let lastPush = 0;
       child.stdout?.on("data", (d) => {
-        out += d;
+        job.out += d;
         const now = Date.now();
         if (onUpdate && now - lastPush > 2000) {
           lastPush = now;
-          onUpdate({ content: [{ type: "text", text: `subagent on ${model.provider}/${model.id} running…\n${out.slice(-2000)}` }], details: { running: true } });
+          onUpdate({ content: [{ type: "text", text: `subagent on ${model.provider}/${model.id} running\u2026\n${job.out.slice(-2000)}` }], details: undefined });
         }
       });
       child.stderr?.on("data", (d) => {
-        err += d;
+        job.err += d;
       });
-      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
       child.on("error", (e) => {
-        clearTimeout(timer);
-        release();
+        job.status = "done";
+        job.finishedAt = Date.now();
+        childKeys.delete(childSid);
+        reservedKeys.delete(key);
+        if (onHeld) noteLeaseUse();
         reject(e);
       });
       child.on("close", (code) => {
-        clearTimeout(timer);
-        release();
-        resolveP({ text: out.trim() || (err.trim() ? `stderr:\n${err.trim()}` : "(no output)"), code, killed: code === null });
+        job.code = code;
+        job.status = "done";
+        job.finishedAt = Date.now();
+        childKeys.delete(childSid);
+        reservedKeys.delete(key);
+        if (onHeld) noteLeaseUse(); // the work finished on our box, recently
+        resolveP({ text: job.out.trim() || (job.err.trim() ? `stderr:\n${job.err.trim()}` : "(no output)"), code });
       });
+    });
+    return { job, done };
+  }
+
+  // a child nobody waited for reports itself into the conversation, the same path the human queue uses
+  function deliverChild(job: ChildJob, r: { text: string; code: number | null }): void {
+    pi.sendMessage({
+      customType: "fleet-child-result",
+      content: `[child ${job.provider}/${job.modelId} \u00b7 task class ${job.cls} \u00b7 exit ${r.code ?? "ended"}]\n\n${r.text.slice(0, 20000)}`,
+      display: true,
+    });
+    renderWidget();
+  }
+
+  // waiting is a choice the caller makes, and giving up on the wait never stops the child
+  function waitOrRelease(
+    done: Promise<{ text: string; code: number | null }>,
+    job: ChildJob,
+    waitMs?: number,
+  ): Promise<{ text: string; code: number | null; gaveUp?: boolean }> {
+    if (!waitMs) return done;
+    return new Promise((resolveP) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        job.detached = true;
+        done
+          .then((r) => deliverChild(job, r))
+          .catch(() => {});
+        resolveP({
+          text: `job ${job.id} is still running on ${job.provider}/${job.modelId}, it reports itself when it finishes, fleet_results prints what is in flight`,
+          code: null,
+          gaveUp: true,
+        });
+      }, waitMs);
+      timer.unref?.();
+      done
+        .then((r) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolveP({ text: r.text, code: r.code });
+        })
+        .catch(() => {});
     });
   }
 
+  // what a human or the model wants to know, which children are running and what finished unattended
+  function jobLines(): string[] {
+    const live = [...childJobs.values()].filter((j) => j.status === "running");
+    const doneJobs = [...childJobs.values()].filter((j) => j.status === "done").slice(-8).reverse();
+    const lines: string[] = [];
+    lines.push(live.length ? `running (${live.length}):` : "running: none");
+    for (const j of live)
+      lines.push(
+        `  ${j.provider}/${j.modelId} \u00b7 class ${j.cls} \u00b7 ${Math.round((Date.now() - j.startedAt) / 1000)}s \u00b7 ${j.detached ? "detached" : "awaited"} \u00b7 ${j.out.trim() ? "output so far" : "no output yet"}`,
+      );
+    lines.push(doneJobs.length ? `finished:` : "finished: none");
+    for (const j of doneJobs) lines.push(`  ${j.provider}/${j.modelId} \u00b7 exit ${j.code ?? "ended"} \u00b7 ${j.task.slice(0, 60)}`);
+    return lines;
+  }
+
+
   // REGISTRATION
+
+  // what is in flight and what finished unattended, the pair to a detached dispatch
+  pi.registerTool({
+    name: "fleet_results",
+    label: "Fleet jobs",
+    description: [
+      "Print the children this session started, which are still running and which finished since you last looked.",
+      "A detached dispatch returns a job id and the result arrives later as a follow-up, this is how you check on one.",
+    ].join(" "),
+    promptSnippet: "check which fleet children are running and what finished via fleet_results",
+    promptGuidelines: ["Call fleet_results when you need to know whether a dispatched child is done, it never starts work of its own."],
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      return { content: [{ type: "text", text: jobLines().join("\n") }], details: undefined };
+    },
+  });
 
   pi.registerTool({
     name: "fleet_status",
@@ -1868,25 +1998,55 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      subagentCount++;
       renderWidget();
-      const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-${subagentCount}`;
+      const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-${childKeys.size + 1}`;
+      const own = chosen ? chosen.key === ownModelKey() : false;
+      if (own && params.wait === true) {
+        reservedKeys.delete(chosen?.key ?? "");
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "waiting for a child on this session's own box cannot work, this turn holds the only slot and the child queues behind it, drop wait and the child starts when this turn ends",
+            },
+          ],
+          details: undefined,
+        };
+      }
       try {
-        const r = await runSubagent(model, params.task, params.cwd || ctx.cwd, (params.timeout ?? 600) * 1000, onUpdate, signal, childSid);
-        const own = ctxRef?.model ? modelKey(ctxRef.model) === modelKey(model) : false; // canonical form, so twins match too
+        const { job, done } = startChild(model, params.task, params.cwd || ctx.cwd, cls, childSid, onUpdate);
+        if (params.wait !== true) {
+          job.detached = true;
+          done
+            .then((r) => deliverChild(job, r))
+            .catch(() => {});
+          renderWidget();
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `dispatched to ${model.provider}/${model.id} (task class ${cls}), job ${job.id}. Results arrive as a follow-up when it finishes, fleet_results prints what is in flight.`,
+              },
+            ],
+            details: { jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, detached: true },
+          };
+        }
+        const r = await waitOrRelease(done, job, (params.wait_seconds ?? 600) * 1000);
         const caveat = own
           ? "\n\n(note: ran on this session's own server, which serves one request at a time, so your next turn re-reads its prefix cache)"
           : "";
         return {
           isError: r.code !== 0,
-          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}` }],
+          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}` }],
           details: { provider: model.provider, model: model.id, cwd: params.cwd || ctx.cwd, exit: r.code, taskClass: cls, score: chosen?.score, locality: chosen?.kind },
         };
       } catch (e) {
         return { isError: true, content: [{ type: "text", text: `subagent failed: ${(e as Error).message}` }], details: undefined };
       } finally {
-        subagentCount--;
-        childKeys.delete(childSid);
+        // a detached child is released by its own close handler, not by the call that dispatched it
+        if (!childJobs.get(childSid)?.detached) childKeys.delete(childSid);
         renderWidget();
       }
     },
@@ -1945,27 +2105,57 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      subagentCount += picked.length;
       renderWidget();
       const runOne = async (m: Model, key: string, q: (typeof tasks)[number], cls: TaskClass, i: number) => {
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
+        const { job, done } = startChild(m, q.task, q.cwd || ctx.cwd, cls, childSid);
+        if (params.wait !== true) {
+          job.detached = true;
+          done
+            .then((r) => deliverChild(job, r))
+            .catch(() => {});
+          return { m, cls, code: null, out: "", err: false, job };
+        }
         try {
-          const r = await runSubagent(m, q.task, q.cwd || ctx.cwd, (q.timeout ?? 600) * 1000, undefined, signal, childSid);
-          return { m, cls, code: r.code, out: r.text || "", err: r.code !== 0 };
+          const r = await waitOrRelease(done, job, (q.wait_seconds ?? 600) * 1000);
+          return { m, cls, code: r.code, out: r.text || "", err: r.code !== 0 && !r.gaveUp, job };
         } catch (e) {
-          return { m, cls, code: -1, out: (e as Error).message, err: true };
+          return { m, cls, code: -1, out: (e as Error).message, err: true, job };
         } finally {
-          reservedKeys.delete(key);
-          childKeys.delete(childSid);
+          // a detached child keeps its reservation and its registration until it closes
+          if (params.wait === true) {
+            reservedKeys.delete(key);
+            childKeys.delete(childSid);
+          }
         }
       };
       try {
         const results = await Promise.all(picked.map((p, i) => runOne(p.model, p.key, p.q, p.cls, i)));
-        const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "killed"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
+        const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "ended"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
         if (skipped.length)
           blocks.push(
             `not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${q.task.slice(0, 200)}`).join("\n")}` + modeNote(),
           );
+        if (params.wait !== true) {
+          return {
+            isError: skipped.length > 0,
+            content: [
+              {
+                type: "text",
+                text:
+                  `${results.length} task(s) dispatched, ${skipped.length} not run\n\n` +
+                  results.map((r) => `  job ${r.job.id} on ${r.m.provider}/${r.m.id} (class ${r.cls})`).join("\n") +
+                  (skipped.length ? "\n\n" + blocks.join("\n\n") : "") +
+                  "\n\nResults arrive as follow-ups as each finishes, fleet_results prints what is in flight.",
+              },
+            ],
+            details: {
+              dispatched: results.map((r) => ({ jobId: r.job.id, provider: r.m.provider, model: r.m.id, taskClass: r.cls })),
+              notRun: skipped.length,
+              subagents: subagentMode,
+            },
+          };
+        }
         return {
           isError: results.some((r) => r.err),
           content: [{ type: "text", text: `${results.length} task(s) ran in parallel, ${skipped.length} not run\n\n${blocks.join("\n\n---\n\n")}` }],
@@ -1976,7 +2166,6 @@ export default function (pi: ExtensionAPI) {
           },
         };
       } finally {
-        subagentCount -= picked.length;
         for (const p of picked) reservedKeys.delete(p.key);
         renderWidget();
       }
@@ -2456,15 +2645,14 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(["slice-of-pi: no fleet slot is idle and unclaimed:", ...ranked.slice(0, 6).map((r) => `  ${rankLine(r)}`)].join("\n"), "error");
       return;
     }
-    subagentCount++;
     renderWidget();
-    const childSid = `${selfRecord().sessionId}-child-${Date.now().toString(36)}-${subagentCount}`;
+    const childSid = `${selfRecord().sessionId}-child-${Date.now().toString(36)}-${childKeys.size + 1}`;
     ctx.ui.notify(`slice-of-pi: subagent starting on ${model.provider}/${model.id} (class ${cls}, score ${chosen?.score ?? "?"})…`, "info");
     try {
-      const r = await runSubagent(model, task, ctx.cwd, 600_000, undefined, undefined, childSid);
+      const r = await startChild(model, task, ctx.cwd, cls, childSid).done;
       pi.sendMessage({
         customType: "subagent-result",
-        content: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "killed"} · task class ${cls} · score ${chosen?.score ?? "?"}]
+        content: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} · task class ${cls} · score ${chosen?.score ?? "?"}]
 
 ${r.text}`,
         display: true,
@@ -2472,7 +2660,6 @@ ${r.text}`,
     } catch (e) {
       ctx.ui.notify(`slice-of-pi: subagent failed: ${(e as Error).message}`, "error");
     } finally {
-      subagentCount--;
       childKeys.delete(childSid);
       renderWidget();
     }

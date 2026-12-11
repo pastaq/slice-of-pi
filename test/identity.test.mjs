@@ -67,6 +67,7 @@ async function main() {
   const tools = {};
   const widgets = [];
   const notes = [];
+const sent = [];
   const ctx = {
     cwd: process.cwd(),
     hasUI: true,
@@ -93,7 +94,7 @@ async function main() {
     registerCommand: (n, c) => (commands[n] = c),
     registerTool: (t) => (tools[t.name] = t),
     appendEntry: () => {},
-    sendMessage: () => {},
+    sendMessage: (m) => sent.push(m),
     setModel: async (m) => {
       ctx.model = m;
     },
@@ -226,19 +227,37 @@ async function main() {
   // attribution still has to work, which it does on a box that is ours but not claimed, so the lease
   // comes off first and the own server becomes a legitimate target again
   await commands.lease.handler("set_lease off", ctx);
+
+  // waiting for a child on this session's own box cannot work, this turn holds the only slot
+  const waitedOwn = await tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box", wait: true }, undefined, undefined, ctx);
+  assert.equal(waitedOwn.isError, true, "wait true on this session's own box is refused, got " + waitedOwn.content?.[0]?.text);
+  assert.match(waitedOwn.content[0].text, /queues behind it/, "and the refusal explains the queue, got " + waitedOwn.content[0].text);
   // pinned to our own box, this test is about own-slot attribution
   // not about which box an unpinned dispatch prefers
   // fit preferring the roomier box is asserted in fit.test.mjs
-  const runPromise = tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box" }, undefined, undefined, ctx);
-  await sleep(1500);
-  const during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  // detached by default, the call returns a job and the finished child reports itself later
+  const dispatched = await tools.fleet_subagent.execute("t", { task: "audit something", model: "lan_box" }, undefined, undefined, ctx);
+  assert.equal(dispatched.isError, false, `a detached dispatch returns a job: ${dispatched.content?.[0]?.text}`);
+  assert.ok(dispatched.details?.jobId, "the call reports the job it started");
+  assert.equal(dispatched.details?.detached, true, "and says the child is detached");
+  // the announce record is rebuilt on the poll tick, so read it once the child shows up
+  let during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  const untilChild = Date.now() + 12000;
+  while (!(Number(during.subagents) >= 1) && Date.now() < untilChild) {
+    await sleep(400);
+    during = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
+  }
   assert.ok(Number(during.subagents) >= 1, `announcement reports the running child (subagents=${during.subagents})`);
-  assert.ok(Array.isArray(during.childSids) && during.childSids.length >= 1, `child session id published so peers attribute it to us: ${JSON.stringify(during.childSids)}`);
+  assert.ok(Array.isArray(during.childSids) && during.childSids.length >= 1, `child session id published so peers attribute its work to us, got ${JSON.stringify(during.childSids)}`);
   assert.match(during.childSids[0], /^pi-.*-child-/, "child id carries our lineage (own session id + child marker)");
-  const res = await runPromise;
-  assert.equal(res.isError, false, `own-slot subagent completed: ${res.content?.[0]?.text}`);
-  assert.match(res.content[0].text, /OWN SLOT/, "result states it ran on this session's own slot");
-  assert.match(res.content[0].text, /child done/, "the child's output came back");
+  const sentBefore = sent.length;
+  const until = Date.now() + 20000;
+  while (sent.length < sentBefore + 1 && Date.now() < until) await sleep(400);
+  assert.ok(sent.length >= sentBefore + 1, "the finished child arrives as a follow-up");
+  assert.match(sent.at(-1).customType ?? "", /fleet-child-result/, "the follow-up carries the child result type");
+  assert.match(sent.at(-1).content, /child done/, "the child's output came back on its own");
+  const jobs = await tools.fleet_results.execute("t", {}, undefined, undefined, ctx);
+  assert.match(jobs.content[0].text, /lan_box\//, "fleet_results names the box the child ran on, got " + jobs.content[0].text);
   const after = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
   assert.equal(Number(after.subagents), 0, "child count released when the child exits");
   assert.deepEqual(after.childSids ?? [], [], "no stale child ids left published");

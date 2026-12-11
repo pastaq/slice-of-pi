@@ -34,7 +34,8 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
 
 The tools the model sees are `fleet_subagent`, `fleet_batch` for 1 to 8 independent tasks in one call,
-and `fleet_status`, which is the same view the model reads before it delegates.
+`fleet_status`, the same view the model reads before it delegates, and `fleet_results`, which prints
+the children in flight and what finished unattended.
 
 ## Behaviour worth knowing
 
@@ -75,7 +76,8 @@ Every turn carries a live `fleet` section in the system prompt, built from curre
 can never advertise a box that is busy. It names the idle boxes, states where children may run, and says
 what belongs on a slot. The argument is economics, a local read costs nothing while a child costs a whole
 model run, so the steps that have to think go out and free local I/O stays local. One fan-out
-call is cheaper than the local grind it replaces, which is why `fleet_batch` exists.
+call is cheaper than the local grind it replaces, which is why `fleet_batch` exists. A dispatch is detached,
+the call returns a job id, your turn keeps running, and the finished child reports itself as a follow-up.
 
 A bound on local tool calls was implemented, measured, and removed. A capable model delegated on its
 own with no refusals and did its cheap reads locally, a weak one answered a refusal by writing a very

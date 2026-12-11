@@ -122,6 +122,9 @@ cannot be unstored, only rewritten.
 - Where children may run is a human setting with three answers, `remote` other boxes only and the default,
   `local` this box only, `off` no delegation at all. No tool parameter opens it, and `off` answers both tools
   with one terse line so the work stays local.
+- Dispatch is detached by default, the call returns a job id and the result arrives as a follow-up. Nothing
+  kills a child mid-request, a wait that ends releases the call and leaves the child running, and a child on
+  this session's own box is never waited for, since our turn holds the only slot there.
 - One physical server is one identity, from live `GET /props` fingerprints plus the tailscale hostname
   contradiction guard, never from provider naming. LAN and tailnet twins fold into one entry, two processes on
   one box stay separate, and self-detection matches on session id because pids collide across hosts.

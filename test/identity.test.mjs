@@ -9,6 +9,10 @@ import { createHash } from "node:crypto";
 import { claimSigOf, claimSigned, fingerprintProps } from "../extension/scoring.ts";
 import { foreignAnnounce, sleep } from "./harness.mjs";
 
+// an invented key, this is the suite that proves a claim has to be signed to move anything
+const FLEET_KEY = "test-fleet-key";
+const SIGNS = "sign-on-read"; // a claim the mock holder signs with the fleet key
+
 // mirrors the extension's own derivation, a server's identity is a hash of what it reports on /props
 // so every session computes the same id for one box
 const serverId = (props) => `srv-${createHash("sha1").update(fingerprintProps(props)).digest("hex").slice(0, 10)}`;
@@ -49,7 +53,7 @@ function mockServer(props) {
 
 async function main() {
   // a claim must be provable before it can move a conversation, see claimSigned
-  const KEY = "test-fleet-key";
+  const KEY = FLEET_KEY;
   const ts = new Date().toISOString();
   const now = Date.now();
   const holder = { sessionId: "sess-a", leasing: "srv-aaaa111122/alpha.m", leaseActiveAt: now - 1000, ts, holderNow: now, lastSeen: now, now };
@@ -74,6 +78,7 @@ async function main() {
 
   process.env.SLICE_OF_PI_PORT = "18890";
   process.env.SLICE_OF_PI_POLL_MS = "1000";
+  process.env.SLICE_OF_PI_FLEET_KEY = FLEET_KEY; // so this suite covers the signed path, not only the unsigned one
   const { default: factory } = await import("../extension/index.ts");
 
   const handlers = {};
@@ -164,6 +169,8 @@ const sent = [];
   await sleep(1500);
   const announce2 = await (await fetch(`http://127.0.0.1:${announcePort}/lease`)).json();
   assert.equal(announce2.leasing, announce.leasing, "LAN address and tailnet address of one server share one lease key");
+  assert.ok(announce2.claimSig, "a claim we hold carries a signature");
+  assert.equal(claimSigOf(FLEET_KEY, announce2), announce2.claimSig, "and it is signed over what the record itself publishes");
 
   // auto-release is on by default
   // the announce carries what a peer needs to judge the claim without asking us
@@ -383,7 +390,12 @@ const sent = [];
     ts: new Date().toISOString(),
     port: 18891,
   };
-  const thief = await foreignAnnounce(18891, () => thiefRec);
+  // the stranger signs at read time while its claim is marked SIGNS, so a later change of claim cannot leave a stale signature behind
+  const thief = await foreignAnnounce(18891, () => {
+    const rec = { ...thiefRec };
+    if (rec.claimSig === SIGNS) rec.claimSig = claimSigOf(FLEET_KEY, rec);
+    return rec;
+  });
   let compacted = 0;
   let compactInstructions = "";
   ctx.compact = (opts) => {
@@ -392,6 +404,16 @@ const sent = [];
     setTimeout(() => opts?.onComplete?.({}), 30);
   };
   ctx.isIdle = () => true;
+  // an unprovable claim moves nothing, with a fleet key set a stranger that cannot sign leaves us where we are
+  thiefRec.claimSig = "00000000000000000000000000000000";
+  await sleep(3500);
+  assert.equal(compacted, 0, "a badly signed claim does not evict us");
+  assert.equal(ctx.model.provider, "lan_box", "and we are still on the model it tried to take");
+  thiefRec.claimSig = null;
+  await sleep(3500);
+  assert.equal(compacted, 0, "an unsigned claim does not evict us either");
+  // now the same record with a signature made under the shared key, which is what a session of this fleet sends
+  thiefRec.claimSig = SIGNS;
   const evictFrom = notes.length;
   await sleep(3500); // two poll ticks, discover the claim, then flee
   const evictMsgs = notes.slice(evictFrom).join(" | ");
@@ -522,6 +544,26 @@ const sent = [];
   thiefRec.leasing = null;
   thief.close();
 
+  // a holder we cannot argue with, a claim signed under the fleet key for the server its own fingerprint names
+  // this is the state the picker must mark, since a contradicted or unsigned claim moves nothing
+  const holderKey = `${serverId(PROPS_C)}/alpha.m`;
+  const holderRec = {
+    sessionId: "pi-holder-777",
+    pid: 777,
+    hostname: "elsewhere",
+    label: "holder session",
+    cwd: "/tmp",
+    model: holderKey,
+    leasing: holderKey,
+    leasingFp: fingerprintProps(PROPS_C),
+    leasingName: "other_box/alpha.m",
+    subagents: 0,
+    ts: new Date().toISOString(),
+    port: 18891,
+  };
+  const leased = await foreignAnnounce(18891, () => ({ ...holderRec, claimSig: claimSigOf(FLEET_KEY, holderRec) }));
+  await sleep(1500);
+
   // the picker reads as aligned columns, one identity per row, no fact stated twice, nothing dangling
   const listed = [];
   const picker = ctx.ui.select;
@@ -549,6 +591,7 @@ const sent = [];
   assert.equal(listed.filter((l) => l.includes("⚑")).length, 1, `only the leased box is flagged: ${JSON.stringify(listed)}`);
   assert.match(listed[1], /(idle|busy )/, `and a leased row still shows its slot state: ${listed[1]}`);
 
+  leased.close();
   a.srv.close();
   b.srv.close();
   c.srv.close();

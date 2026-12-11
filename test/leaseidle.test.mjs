@@ -7,7 +7,7 @@
 import http from "node:http";
 import assert from "node:assert/strict";
 import { claimRespected, fingerprintProps } from "../extension/scoring.ts";
-import { loadConfig } from "../extension/index.ts";
+import { FLEET_BODY_MAX, fleetText, loadConfig } from "../extension/index.ts";
 import { foreignAnnounce, sleep } from "./harness.mjs";
 
 
@@ -48,6 +48,26 @@ async function main() {
   const fresh = Date.now();
   assert.ok(fresh - fresh < bad.leaseIdleMs, "a fresh lease sits inside its own window, so the release check can fire");
   for (const k of ["POLL_MS", "LEASE_IDLE_MS", "PORT"]) delete process.env[`SLICE_OF_PI_${k}`];
+
+  // a fleet reply is capped as it streams, so a host that sends a fat body cannot fill our memory
+  // a plain server reply is chunked and carries no length, so the cap has to count bytes as they arrive
+  const fat = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write("[".padEnd(FLEET_BODY_MAX + 4096, "1"));
+    res.end();
+  });
+  await new Promise((r) => fat.listen(0, "127.0.0.1", r));
+  const fatUrl = `http://127.0.0.1:${fat.address().port}/lease`;
+  assert.equal(await fleetText(await fetch(fatUrl)), null, `a body over the ${FLEET_BODY_MAX} byte cap is refused`);
+  fat.close();
+  const thin = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end('{"pid":7,"sessionId":"thin"}');
+  });
+  await new Promise((r) => thin.listen(0, "127.0.0.1", r));
+  const thinUrl = `http://127.0.0.1:${thin.address().port}/lease`;
+  assert.match(String(await fleetText(await fetch(thinUrl))), /"sessionId":"thin"/, "a normal fleet reply is read whole");
+  thin.close();
 
   const box = await mockServer(PROPS);
   const models = [{ provider: "lan_box", id: "alpha.m", name: "Box", baseUrl: `http://127.0.0.1:${box.port}/v1` }];

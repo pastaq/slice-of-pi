@@ -58,6 +58,40 @@ function numOf(raw: unknown, fallback: number, min: number, max: number): number
   return Math.max(min, Math.min(max, n));
 }
 
+// one capped fleet reply, a peer that streams a fat body is refused as the cap is passed
+// every fleet reply is a small JSON document, and a chunked body carries no length, so the cap is on bytes read
+export const FLEET_BODY_MAX = 65536;
+export async function fleetText(res: Response, max = FLEET_BODY_MAX): Promise<string | null> {
+  if (!res.ok) return null;
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > max) return null;
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+  const decode = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text;
+    bytes += value?.byteLength ?? 0;
+    if (bytes > max) {
+      await reader.cancel();
+      return null;
+    }
+    text += decode.decode(value, { stream: true });
+  }
+}
+
+// a fleet reply we could not read or could not parse is the same thing, no value
+function parseJson(text: string | null): unknown {
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 // session entry customType, one spelling for reads and writes alike
 function entryType(kind: string): string {
   return `${PKG_ID}-${kind}`;
@@ -512,8 +546,8 @@ export default function (pi: ExtensionAPI) {
   async function probe(ip: string, port: number, timeoutMs: number): Promise<Probe> {
     try {
       const res = await fetch(`http://${ip}:${port}/lease`, { signal: AbortSignal.timeout(timeoutMs) });
-      if (res.status !== 200) return { kind: "refused" };
-      const j = (await res.json()) as Partial<PeerSession>;
+      const j = (await fleetText(res).then(parseJson)) as Partial<PeerSession> | null;
+      if (!j) return { kind: "refused" };
       if (typeof j?.pid !== "number" || typeof j?.sessionId !== "string") return { kind: "refused" };
       // only pid and sessionId are required, anything else absent or wrongly typed reads as no value rather than throwing
       const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
@@ -630,8 +664,8 @@ export default function (pi: ExtensionAPI) {
     const headers = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
     try {
       const res = await fetch(propsUrl(baseUrl), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
-      if (!res.ok) return null; // 401 or no /props, identity and specs stay unknown
-      const j = await res.json().catch(() => null);
+      // 401, no /props or an oversized body, identity and specs stay unknown
+      const j = parseJson(await fleetText(res));
       return j && typeof j === "object" ? j : null;
     } catch {
       return null;
@@ -799,7 +833,7 @@ export default function (pi: ExtensionAPI) {
           try {
             const res = await fetch(url, { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
             const rttMs = Date.now() - t0;
-            const data = await res.json().catch(() => null);
+            const data = parseJson(await fleetText(res));
             if (Array.isArray(data)) {
               const busy = data.filter((s: { is_processing?: boolean }) => s.is_processing).length;
               const tps = await measureTps(id, url, headers, busy, prev?.tps ?? null);
@@ -869,8 +903,8 @@ export default function (pi: ExtensionAPI) {
   async function measureTps(provider: string, slotsEndpoint: string, headers: Record<string, string>, busy: number, prevTps: number | null): Promise<number | null> {
     try {
       const res = await fetch(slotsEndpoint.replace(/\/slots$/, "/metrics"), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
-      if (!res.ok) return prevTps;
-      const txt = await res.text();
+      const txt = await fleetText(res);
+      if (txt === null) return prevTps;
       const m = txt.match(/^\s*(?:llm:|llama:)?(?:eval|generation)_tokens_total\s+(\d+(?:\.\d+)?)/m);
       if (!m) return prevTps;
       const toks = Number(m[1]);

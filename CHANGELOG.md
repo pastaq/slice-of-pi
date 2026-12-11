@@ -4,6 +4,24 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.3.0] - 2026-12-11
+
+### Features
+
+- Dispatch detaches and reports itself as a follow-up.
+- Subagents row with three answers, remote, local, off.
+
+### Bug fixes
+
+- Keep lease text terse.
+- Report a released wait as a child still running.
+- Read each settings row from its own values.
+
+### Chores
+
+- One mode list, one name folder, one detach path.
+- Release by OIDC
+
 ## [0.2.1] - 2026-12-10
 
 ### Bug fixes

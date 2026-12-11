@@ -3,6 +3,8 @@
 // perf is how good this model is for the task class, quant quality, parameter size, and measured tokens per second
 // locality is same box over LAN over tailnet, penalized by live RTT measured while polling /slots
 
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 export type TaskClass = "reasoning" | "code" | "research" | "writing" | "light";
 
 export const TASK_CLASSES: TaskClass[] = ["reasoning", "code", "research", "writing", "light"];
@@ -598,4 +600,39 @@ export function claimRespected(claim: string | null, r: LeaseClaimSignal): boole
   const rawSkew = holderNow > 0 && seen > 0 ? holderNow - seen : 0;
   const skew = Math.abs(rawSkew) > SKEW_CAP_MS ? 0 : rawSkew;
   return r.now - (activeAt - skew) <= idleMs + claimGraceMs(idleMs);
+}
+
+// a claim signature binds a claim to a session that holds the fleet key, so a stranger cannot push us off a box
+// the payload carries the holder's own timestamp, so a captured claim ages out instead of pinning a key for ever
+export interface ClaimSignal extends LeaseClaimSignal {
+  sessionId: string;
+  leasing: string | null;
+  claimSig?: string | null; // hex digest the holder published with the claim
+  ts: string; // the holder's timestamp exactly as it sent it, the payload is signed over this text
+}
+
+export const CLAIM_FRESH_MS = 3_600_000; // a signed claim whose own clock is older than this is stale
+export const CLAIM_NEW_MS = 600_000; // and one claiming a time well ahead of ours is not ours either
+
+export function claimSigOf(
+  fleetKey: string,
+  r: { sessionId: string; leasing: string | null; leaseActiveAt?: number | null; ts: string },
+): string {
+  return createHmac("sha256", fleetKey)
+    .update(`${r.sessionId}|${r.leasing ?? ""}|${r.leaseActiveAt ?? 0}|${r.ts}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+// no fleet key means no signing, which is a fleet that trusts its whole network
+// with a key set an unsigned claim is ignored, since an unprovable claim must not move a conversation
+export function claimSigned(fleetKey: string, r: ClaimSignal): boolean {
+  if (!fleetKey) return true;
+  const want = claimSigOf(fleetKey, r);
+  const got = r.claimSig ?? "";
+  if (got.length !== want.length) return false;
+  if (!timingSafeEqual(Buffer.from(got, "utf8"), Buffer.from(want, "utf8"))) return false;
+  const at = Number(r.holderNow);
+  if (!(at > 0)) return false;
+  return r.now - at <= CLAIM_FRESH_MS && at - r.now <= CLAIM_NEW_MS;
 }

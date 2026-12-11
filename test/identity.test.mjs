@@ -6,7 +6,7 @@
 import http from "node:http";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { fingerprintProps } from "../extension/scoring.ts";
+import { claimSigOf, claimSigned, fingerprintProps } from "../extension/scoring.ts";
 import { foreignAnnounce, sleep } from "./harness.mjs";
 
 // mirrors the extension's own derivation, a server's identity is a hash of what it reports on /props
@@ -48,6 +48,20 @@ function mockServer(props) {
 // unlike a vanished announcer it is seen immediately, since a vanished peer is only dropped after the stale grace
 
 async function main() {
+  // a claim must be provable before it can move a conversation, see claimSigned
+  const KEY = "test-fleet-key";
+  const ts = new Date().toISOString();
+  const now = Date.now();
+  const holder = { sessionId: "sess-a", leasing: "srv-aaaa111122/alpha.m", leaseActiveAt: now - 1000, ts, holderNow: now, lastSeen: now, now };
+  const signed = { ...holder, claimSig: claimSigOf(KEY, holder) };
+  assert.ok(claimSigned("", holder), "a fleet with no key keeps signing nothing");
+  assert.ok(claimSigned(KEY, signed), "a claim signed with the fleet key is honoured");
+  assert.ok(!claimSigned(KEY, holder), "an unsigned claim is ignored once a key is set");
+  assert.ok(!claimSigned(KEY, { ...signed, leasing: "srv-bbbb333344/other.m" }), "a captured signature cannot name another server");
+  assert.ok(!claimSigned(KEY, { ...signed, sessionId: "sess-b" }), "nor another session");
+  const stale = { ...holder, ts: new Date(now - 3 * 3600_000).toISOString(), holderNow: now - 3 * 3600_000, claimSig: claimSigOf(KEY, { ...holder, ts: new Date(now - 3 * 3600_000).toISOString() }) };
+  assert.ok(!claimSigned(KEY, stale), "a captured claim ages out on its own timestamp instead of pinning a key");
+
   const a = await mockServer(PROPS_A);
   const b = await mockServer(PROPS_A); // same running config, different address
   const c = await mockServer(PROPS_C); // different running config

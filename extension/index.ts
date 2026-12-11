@@ -17,6 +17,8 @@ import { Container, type SettingItem, SettingsList, visibleWidth } from "@earend
 import { createHash } from "node:crypto";
 import {
   claimRespected,
+  claimSigOf,
+  claimSigned,
   classifyTaskText,
   dedupeFleet as dedupeFleetPure,
   fingerprintProps,
@@ -136,6 +138,7 @@ interface PeerSession {
   leaseIdleMs?: number | null; // idle window the holder declared, null means holds until released
   leaseExpired?: boolean; // holder released the claim for idleness
   holderNow?: number | null; // holder clock when we polled it, which removes skew
+  claimSig?: string | null; // claim signature over the holder's own session, claim and timestamp
   subagents: number;
   ts: string;
   lastSeen: number;
@@ -170,6 +173,7 @@ export function loadConfig(): {
   pollMs: number;
   queueParallel: number;
   leaseIdleMs: number;
+  fleetKey: string;
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
 } {
@@ -194,6 +198,8 @@ export function loadConfig(): {
     leaseIdleMs: envOf("LEASE_IDLE_MS")
       ? numOf(envOf("LEASE_IDLE_MS"), idleDefault, 250, 86_400_000)
       : idleDefault,
+    // shared secret that makes a claim provable, empty means claims are unsigned
+    fleetKey: String(envOf("FLEET_KEY") ?? cfg.fleetKey ?? ""),
     profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:
@@ -407,6 +413,8 @@ export default function (pi: ExtensionAPI) {
 
   function selfRecord() {
     const c = ctxRef;
+    const nowIso = new Date().toISOString();
+    const claim = leasingEnabled && heldKey && !leaseExpired ? heldKey : null;
     return {
       sessionId,
       // the build this session runs, so a mixed fleet becomes visible instead of silently mis-resolving claims
@@ -417,7 +425,9 @@ export default function (pi: ExtensionAPI) {
       // what we call our own model, so peers can name it when their fleet view of this server differs from ours
       modelName: c?.model?.provider && c?.model?.id ? `${c.model.provider}/${c.model.id}` : null,
       // an idle-released claim is published as no claim, the box is free until this session uses it again
-      leasing: leasingEnabled && heldKey && !leaseExpired ? heldKey : null,
+      leasing: claim,
+      // with a fleet key set a claim only counts when it carries this signature, so a stranger cannot move us
+      claimSig: claim && cfg.fleetKey ? claimSigOf(cfg.fleetKey, { sessionId, leasing: claim, leaseActiveAt: lastLeaseUseAt, ts: nowIso }) : null,
       // publish what the claimed server actually runs, so a peer that cannot fingerprint it still resolves the claim to the right slot
       leasingFp: leasingEnabled && heldProvider ? fpByProvider.get(heldProvider)?.fp ?? null : null,
       // and what this session CALLS it, for peers whose fleet view differs
@@ -430,7 +440,7 @@ export default function (pi: ExtensionAPI) {
       subagents: childKeys.size,
       // our children claim nothing, but a peer that sees one must know it is ours and not a rival holder
       childSids: [...childKeys.keys()],
-      ts: new Date().toISOString(),
+      ts: nowIso,
       port: myPort ?? cfg.portBase,
     };
   }
@@ -575,6 +585,7 @@ export default function (pi: ExtensionAPI) {
           leaseIdleMs: num(j.leaseIdleMs),
           leaseExpired: j.leaseExpired === true,
           holderNow: Number.isFinite(Date.parse(ts)) ? Date.parse(ts) : null,
+          claimSig: str(j.claimSig),
           subagents: Number(j.subagents ?? 0),
           ts,
           lastSeen: Date.now(),
@@ -1021,7 +1032,12 @@ export default function (pi: ExtensionAPI) {
   // a holder that has not touched the box inside its own idle window plus grace blocks nothing, even while it still publishes the claim
   // an idle, crashed or stuck holder cannot hold a GPU hostage
   // a holder publishing no window, auto-release off, is respected indefinitely
+  // a claim must be provable before it can move a conversation
+  // with a fleet key set an unsigned claim is ignored, and a signed one ages out on the holder's own timestamp
+  // a published fingerprint that settles to a different server than its own claim key names is contradicted
   function claimOf(r: PeerSession): string | null {
+    if (!claimSigned(cfg.fleetKey, r)) return null;
+    if (contradictedClaim(r)) return null;
     return claimRespected(r.leasing, {
       leaseExpired: r.leaseExpired,
       leaseIdleMs: r.leaseIdleMs,
@@ -1032,6 +1048,16 @@ export default function (pi: ExtensionAPI) {
     })
       ? r.leasing
       : null;
+  }
+
+  function contradictedClaim(r: PeerSession): boolean {
+    const key = r.leasing;
+    const fp = r.leasingFp;
+    if (!key || !fp) return false;
+    const i = key.indexOf("/");
+    const srv = i > 0 ? key.slice(0, i) : key;
+    const local = idForFingerprint(fp);
+    return !!local && local !== srv;
   }
 
   function holdersOf(key: string): PeerSession[] {
@@ -1966,6 +1992,7 @@ export default function (pi: ExtensionAPI) {
       // an idle-released peer claim is not a claim, that slot is free
       const claims = [...peers.values()].filter((r) => claimOf(r));
       lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} \u00b7 ${peerTag(r)}`).join(", ")}` : "claimed by others: none");
+      lines.push(cfg.fleetKey ? "claims are signed with the fleet key" : "claims are unsigned, set fleetKey so a stranger cannot move us");
       lines.push(
         !leasingEnabled || !heldKey
           ? `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`

@@ -89,6 +89,13 @@ cannot be unstored, only rewritten.
   `peerTag` is the only way a holder reaches a notice.
 - A claim is a live announcement, not stored state, and it disappears at the next peer poll once the session is
   gone.
+
+- A claim is honoured only when it can be attributed. With `fleetKey` set, in `slice-of-pi.json` or
+  `SLICE_OF_PI_FLEET_KEY`, a claim carries an HMAC over the holder's own session id, claim key, last use
+  and timestamp, and a claim that is unsigned, badly signed or contradicted by the fingerprint it
+  publishes moves nothing. The signature covers the holder's timestamp, so a captured `/lease` body ages
+  out within an hour instead of pinning a key. With no key the fleet trusts its whole network and
+  `fleet_status` says so.
 - Only loopback and LAN reachable machines can be leased. Cloud and tailnet-only boxes are refused with a note
   about scope, not a claim that the box is broken.
 - The lease tracks the box the session stands on, so a model switch carries the claim to a box it may claim or
@@ -135,7 +142,8 @@ cannot be unstored, only rewritten.
 ## Wire contract
 
 `GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `model`, `modelName`, `leasing`,
-`leasingFp`, `leasingName`, `leaseActiveAt`, `leaseIdleMs`, `leaseExpired`, `subagents`, `childSids`, `ts` and
+`leasingFp`, `leasingName`, `leaseActiveAt`, `leaseIdleMs`, `leaseExpired`, `claimSig`,
+`subagents`, `childSids`, `ts` and
 `port`.
 
 - Adding a field is minor, readers ignore what they do not know.
@@ -163,7 +171,8 @@ cannot be unstored, only rewritten.
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,
   `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS` and
-  `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+  `SLICE_OF_PI_ALLOW_TAILNET_LEASE`. A config number that is not a number falls back to its
+  default rather than reaching a timer or a lease.
 - Read-only live checks are always allowed. `curl http://127.0.0.1:8790/lease` returns this session's own
   announce record, ports `8790` and up hold the other sessions on the host, and `fleet_status` shows the fleet
   as this session sees it.

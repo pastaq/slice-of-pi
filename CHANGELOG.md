@@ -4,6 +4,12 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.3.1] - 2026-12-11
+
+### Bug fixes
+
+- Hide session details from other users on the network
+
 ## [0.3.0] - 2026-12-11
 
 ### Features

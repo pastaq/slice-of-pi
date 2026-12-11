@@ -247,6 +247,22 @@ async function main() {
   );
   assert.match(waitedBatch.content[0].text, /ran in parallel/, "a waited fan-out reports what ran together, got " + waitedBatch.content[0].text);
 
+  // a wait that ends is not a failure, the stub child runs 4s so a 50ms window always releases
+  const releasedFollowAt = sent.length + 1;
+  const released = await tools.fleet_subagent.execute(
+    "t",
+    { wait: true, wait_seconds: 0.05, task: "take a while" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(released.isError, false, "a released wait answers as a normal result, got " + JSON.stringify(released.details));
+  assert.equal(released.details?.stillRunning, true, "it says the child is still going");
+  assert.match(released.content[0].text, /the wait released and the child is still running/, "and it points at fleet_results");
+  const releasedDeadline = Date.now() + 20000;
+  while (sent.length < releasedFollowAt && Date.now() < releasedDeadline) await sleep(400);
+  assert.ok(sent.length >= releasedFollowAt, "the released child still reports itself when it finishes");
+
   // 10, a box this session leases is never tasked, and the doctrine says so before a model has to ask
   // the lease follows the box this session stands on, so stand on a claimable one rather than the cloud
   const modelBefore = ctx.model;

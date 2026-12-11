@@ -2041,10 +2041,23 @@ export default function (pi: ExtensionAPI) {
         const caveat = own
           ? "\n\n(note: ran on this session's own server, which serves one request at a time, so your next turn re-reads its prefix cache)"
           : "";
+        const head = r.gaveUp
+          ? `ran ${model.provider}/${model.id} for ${Math.round((job.finishedAt - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`
+          : `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " \u00b7 OWN SLOT" : ""})]`;
         return {
-          isError: r.code !== 0,
-          content: [{ type: "text", text: `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} · task class ${cls} · score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " · OWN SLOT" : ""})]\n\n${r.text}${caveat}` }],
-          details: { provider: model.provider, model: model.id, cwd: params.cwd || ctx.cwd, exit: r.code, taskClass: cls, score: chosen?.score, locality: chosen?.kind },
+          // a wait that released is not a failure, the child is still going and reports itself later
+          isError: r.code !== 0 && !r.gaveUp,
+          content: [{ type: "text", text: `${head}\n\n${r.text}${caveat}` }],
+          details: {
+            provider: model.provider,
+            model: model.id,
+            cwd: params.cwd || ctx.cwd,
+            exit: r.code,
+            taskClass: cls,
+            score: chosen?.score,
+            locality: chosen?.kind,
+            stillRunning: r.gaveUp === true,
+          },
         };
       } catch (e) {
         return { isError: true, content: [{ type: "text", text: `subagent failed: ${(e as Error).message}` }], details: undefined };

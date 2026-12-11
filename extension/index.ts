@@ -2204,7 +2204,7 @@ export default function (pi: ExtensionAPI) {
       }
       const tasks = (params.tasks ?? []) as Array<{ task?: string; cwd?: string; wait_seconds?: number; task_class?: string }>;
       // picks run one at a time so each child lands on a different box, then they all run together
-      const picked: Array<{ model: { provider: string; id: string }; key: string; q: (typeof tasks)[number]; cls: TaskClass }> = [];
+      const picked: Array<{ model: { provider: string; id: string }; key: string; q: (typeof tasks)[number]; cls: TaskClass; sid?: string }> = [];
       const skipped: Array<(typeof tasks)[number]> = [];
       for (const q of tasks) {
         const cls: TaskClass = q.task_class && q.task_class !== "auto" ? (q.task_class as TaskClass) : classifyTaskText(q.task ?? "");
@@ -2224,8 +2224,10 @@ export default function (pi: ExtensionAPI) {
         };
       }
       renderWidget();
-      const runOne = async (m: { provider: string; id: string }, key: string, q: (typeof tasks)[number], cls: TaskClass, i: number) => {
+      const runOne = async (p: (typeof picked)[number], i: number) => {
+        const { model: m, key, q, cls } = p;
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
+        p.sid = childSid;
         const { job, done } = startChild(m, String(q.task ?? ""), String(q.cwd ?? "") || ctx.cwd, cls, childSid);
         if (params.wait !== true) {
           detachChild(job, done);
@@ -2238,14 +2240,15 @@ export default function (pi: ExtensionAPI) {
           return { m, cls, code: -1, out: (e as Error).message, err: true, job };
         } finally {
           // a detached child keeps its reservation and its registration until it closes
-          if (params.wait === true) {
+          // a released wait is a detach, the child is still on that box and its close handler frees it
+          if (params.wait === true && !childJobs.get(childSid)?.detached) {
             reservedKeys.delete(key);
             childKeys.delete(childSid);
           }
         }
       };
       try {
-        const results = await Promise.all(picked.map((p, i) => runOne(p.model, p.key, p.q, p.cls, i)));
+        const results = await Promise.all(picked.map((p, i) => runOne(p, i)));
         const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "ended"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
         if (skipped.length)
           blocks.push(
@@ -2281,7 +2284,9 @@ export default function (pi: ExtensionAPI) {
           },
         };
       } finally {
-        for (const p of picked) reservedKeys.delete(p.key);
+        // a child that is still running keeps its box, its close handler frees the reservation
+        // dropping it here would offer a busy slot to the next pick
+        for (const p of picked) if (!p.sid || !childJobs.get(p.sid)?.detached) reservedKeys.delete(p.key);
         renderWidget();
       }
     },

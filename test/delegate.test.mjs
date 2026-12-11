@@ -264,6 +264,19 @@ async function main() {
   while (sent.length < releasedFollowAt && Date.now() < releasedDeadline) await sleep(400);
   assert.ok(sent.length >= releasedFollowAt, "the released child still reports itself when it finishes");
 
+  // a batch wait that ends is a detach too, so that box stays taken until its child closes
+  const held = await tools.fleet_batch.execute("t", { wait: true, tasks: [{ task: "take a while", wait_seconds: 0.05 }] }, undefined, undefined, ctx);
+  assert.match(held.content[0].text, /still running/, "a released batch wait says the child is still going, got " + held.content[0].text);
+  const heldBox = `${held.details?.ran?.[0]?.provider}/${held.details?.ran?.[0]?.model}`;
+  assert.notEqual(heldBox, "undefined/undefined", "the released task names the box it went to");
+  const next = await tools.fleet_batch.execute("t", { tasks: [{ task: "another step" }] }, undefined, undefined, ctx);
+  const landed = next.details?.dispatched?.[0];
+  assert.ok(!landed || `${landed.provider}/${landed.model}` !== heldBox, `a box whose child is still running is not offered again, got ${JSON.stringify(next.details?.dispatched)}`);
+  const heldFollowAt = sent.length + 1;
+  const heldDeadline = Date.now() + 20000;
+  while (sent.length < heldFollowAt && Date.now() < heldDeadline) await sleep(400);
+  assert.ok(sent.length >= heldFollowAt, "the released batch child reports itself when it finishes and frees its box");
+
   // 10, a box this session leases is never tasked, and the doctrine says so before a model has to ask
   // the lease follows the box this session stands on, so stand on a claimable one rather than the cloud
   const modelBefore = ctx.model;

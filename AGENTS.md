@@ -114,6 +114,8 @@ cannot be unstored, only rewritten.
   box and may be tasked once lent.
 - Eviction runs only in an interactive session and only when idle, picks the landing spot before it compacts,
   compacts only past 80% of that window, runs once per claim, and never quietly claims the model it lands on.
+- Context size is pi's own usage math, `calculateContextTokens` over `getLastAssistantUsage`, and a newest entry of type
+  compaction means nothing further to fit, so a session that was just compacted is never summarised twice.
 - A fleet with no free box parks the session where it is, with no compaction, migration or claim, retries every
   poll, and moves when a box frees. Cloud and API models are never landing spots.
 - Nothing spawns on its own. The three spawn paths are `fleet_subagent`, `fleet_batch`, and `/lease dispatch`

@@ -269,9 +269,22 @@ async function main() {
   await waitFor(() => (handlers["input"] ? true : false) && !/parked/.test(lastWidget()), "unparking once the holder let go");
   assert.equal(await send("the box is ours again"), "continue", "sends flow once we are not parked");
 
+  // 9, a conversation that was just compacted is not summarised again on its way out, even though
+  // its last turn still reads as crowding the landing box
+  conversation(230_000); // 88% of a 256k landing window, over the 80% line
+  entries.push({ type: "compaction" });
+  for (const m of [A, B, C, D]) m.state.busy = false;
+  const n9 = notes.length;
+  p2.rec.leasing = keyA;
+  p2.rec.leaseActiveAt = Date.now();
+  p2.rec.ts = Date.now();
+  await waitFor(() => ctx.model.provider !== "box_a", "the eviction off the box its local owner took back");
+  assert.equal(compacted, 2, `a session that was just compacted pays for no second summary: ${since(n9)}`);
+  assert.match(since(n9), /just compacted/, `and the move says why nothing was summarised: ${since(n9)}`);
+
   for (const s of [p2, p1]) s.srv.close();
   for (const s of [A, B, C, D]) s.srv.close();
-  console.log("park.test.mjs: all assertions passed (fit before compaction, park on a full fleet, no cloud target, idle lending, deferred eviction, held prompts)");
+  console.log("park.test.mjs: all assertions passed (fit before compaction, park on a full fleet, no cloud target, idle lending, deferred eviction, held prompts, no second summary)");
   process.exit(0);
 }
 

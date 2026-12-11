@@ -12,7 +12,7 @@ import { hostname, homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, getLastAssistantUsage, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
@@ -1195,11 +1195,9 @@ export default function (pi: ExtensionAPI) {
     ];
     if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.tag} holds it`);
     parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
-    // the counts come from the entries, not from the slot counter, since a freed slot and a live
-    // child are different things once a wait has been bounded
-    const waiting = queue.filter((q) => q.status === "queued").length;
-    const running = queue.filter((q) => q.status === "running").length;
-    if (waiting || running) parts.push(`queue: ${waiting} waiting${running ? `, ${running} running` : ""}`);
+    // the counts come from the entries, since a bounded wait frees a slot while its child lives on
+    const c = queueCounts(queue);
+    if (c.waiting || c.running) parts.push(`queue: ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
     if (childKeys.size) parts.push(`${childKeys.size} subagent(s)`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
     ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
@@ -1281,8 +1279,8 @@ export default function (pi: ExtensionAPI) {
     }
     if (parked) lines.push(`This session is parked, ${parked.tag} holds ${boxNameOf(parked.key)}, so nothing of ours runs there.`);
     lines.push("The cost is reasoning, not tool calls. Opening a file or running a grep here costs nothing, while a child costs a whole model run, so what belongs on the fleet is work that has to think, a long analysis, a draft, a large output that needs judging, a second opinion from another model. Sending out a step that only opens a file is worse than doing it here, and reading a list of files one at a time when eight could go out together is the other way round.");
-    const waiting = queue.filter((q) => q.status === "queued").length;
-    if (waiting || queueActive) lines.push(`Queue, ${waiting} human task(s) waiting and ${queueActive} running, they start themselves as slots free.`);
+    const c = queueCounts(queue);
+    if (c.waiting || c.running) lines.push(`Queue, ${c.waiting} human task(s) waiting and ${c.running} running, they start themselves as slots free.`);
     return lines.join("\n");
   }
 
@@ -1310,19 +1308,15 @@ export default function (pi: ExtensionAPI) {
       next.key = free.key;
       next.note = `running on ${free.key}`;
       const childSid = `${self.sessionId}-queue-${next.id}-${Date.now().toString(36)}`;
-      const { done } = startChild(model, next.task, next.cwd, next.cls, childSid);
-      // a wedged child must not stop the queue draining for the rest of the session, so its slot
-      // is freed at the bound while the entry and its box stay held until the child really closes
-      let slotFreed = false;
-      const cap = setTimeout(() => {
-        slotFreed = true;
-        next.note = `still running after ${minsOf(childWaitMs())}, it reports itself when it finishes`;
-        queueActive--;
-        renderWidget();
-      }, childWaitMs());
-      cap.unref?.();
-      done
+      const { job, done } = startChild(model, next.task, next.cwd, next.cls, childSid);
+      // the wait is bounded so a wedged child cannot stop the queue draining for the rest of the session,
+      // while the entry and its box stay held until the child really closes
+      void waitOrRelease(done, job, childWaitMs())
         .then((r) => {
+          if (r.gaveUp) {
+            next.note = `still running after ${minsOf(childWaitMs())}, it reports itself when it finishes`;
+            return;
+          }
           next.status = r.code === 0 ? "done" : "failed";
           next.note = `exit ${r.code ?? "ended"} on ${model.provider}/${model.id}`;
           pi.sendMessage({
@@ -1336,9 +1330,8 @@ export default function (pi: ExtensionAPI) {
           next.note = (e as Error).message;
         })
         .finally(() => {
-          clearTimeout(cap);
           reservedKeys.delete(free.key);
-          if (!slotFreed) queueActive--;
+          queueActive--;
           renderWidget();
         });
     }
@@ -1591,21 +1584,26 @@ export default function (pi: ExtensionAPI) {
     finish(need.compact ? " (no compaction available)" : "");
   }
 
-  // tokens this conversation holds on its current model, taken from the last assistant turn's
-  // usage, where input plus cache reads is what occupies the window and output is what grew it
-  // a compaction entry stops the scan, since anything older than it is bigger than the session now is
-  function contextTokens(): number | undefined {
+  // the branch this session stands on, oldest first, exactly what pi reads for its own compaction
+  function branchEntries(): any[] {
     const sm: any = ctxRef?.sessionManager;
-    const ents: any[] = typeof sm?.getBranch === "function" ? sm.getBranch() : typeof sm?.getEntries === "function" ? sm.getEntries() : [];
-    for (let i = ents.length - 1; i >= 0; i--) {
-      const e = ents[i];
-      if (e?.type === "compaction") return undefined;
-      const u = e?.type === "usage" ? e.usage : e?.message?.role === "assistant" ? e.message.usage : undefined;
-      if (!u) continue;
-      const n = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) + (u.output ?? 0);
-      if (n > 0) return n;
-    }
-    return undefined;
+    if (typeof sm?.getBranch === "function") return sm.getBranch();
+    return typeof sm?.getEntries === "function" ? sm.getEntries() : [];
+  }
+
+  // the newest entry is a compaction, so the window already holds a summary and a second one
+  // would be paid for with nothing left to fit
+  function justCompacted(): boolean {
+    return branchEntries().at(-1)?.type === "compaction";
+  }
+
+  // tokens this conversation holds on its current model, from pi's own usage math on its last
+  // assistant turn, so our fill and pi's own compaction threshold are the same measurement
+  function contextTokens(): number | undefined {
+    const usage = getLastAssistantUsage(branchEntries());
+    if (!usage) return undefined;
+    const tokens = calculateContextTokens(usage);
+    return tokens > 0 ? tokens : undefined;
   }
 
   // the window the landing box is actually running, which is what has to hold the conversation,
@@ -1623,6 +1621,7 @@ export default function (pi: ExtensionAPI) {
   // A conversation within COMPACTION_FILL of that box's running window moves exactly as it is,
   // since a summary loses paths and identifiers and burns a generation on the box being left.
   function compactionNeeded(target: any): { compact: boolean; note: string } {
+    if (justCompacted()) return { compact: false, note: " — just compacted, there is nothing further to fit" };
     const tokens = contextTokens();
     const win = landingWindow(target);
     if (!tokens || !win) return { compact: true, note: " — context size unknown, compacting to be safe" };

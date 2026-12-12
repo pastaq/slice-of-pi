@@ -8,12 +8,13 @@
 // config lives in ~/.pi/agent/slice-of-pi.json with fleetPortBase and pollMs, or env SLICE_OF_PI_PORT and SLICE_OF_PI_POLL_MS
 
 import { spawn, execFile } from "node:child_process";
-import { hostname, homedir } from "node:os";
-import { readFileSync } from "node:fs";
+import { hostname, homedir, tmpdir } from "node:os";
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens, getLastAssistantUsage, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { Container, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, type Component, matchesKey, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
   claimRespected,
@@ -44,6 +45,7 @@ import {
   type ServerIdentityInput,
   type TaskClass,
 } from "./scoring.ts";
+import { childBodyLines, childWidgetLines, clip, durOf, lastToolName, scrollWindow } from "./transcript.ts";
 
 // pi does not export its Model type, and this is the object ctx.model hands us
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -1198,9 +1200,25 @@ export default function (pi: ExtensionAPI) {
     // the counts come from the entries, since a bounded wait frees a slot while its child lives on
     const c = queueCounts(queue);
     if (c.waiting || c.running) parts.push(`queue: ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
-    if (childKeys.size) parts.push(`${childKeys.size} subagent(s)`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
-    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
+    // running children add their own lines below, a live progress row each, then the view hint, then the count
+    const running = [...childJobs.values()].filter((j) => j.status === "running");
+    const childLines = childWidgetLines(
+      running.map((j) => ({
+        label: `${j.provider}/${j.modelId}`,
+        elapsedMs: Date.now() - j.startedAt,
+        lastTool: lastToolName(readChildTranscript(j.id)),
+      })),
+    );
+    // the tick keeps elapsed and the latest tool live between events and stops with the last child
+    if (running.length && !childTickTimer) {
+      childTickTimer = setInterval(renderWidget, 1000);
+      childTickTimer.unref?.();
+    } else if (!running.length && childTickTimer) {
+      clearInterval(childTickTimer);
+      childTickTimer = undefined;
+    }
+    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 "), ...childLines]);
   }
 
   // a compact one-line description of a candidate for the prompt block, the long rankLine is for /rank
@@ -1841,19 +1859,214 @@ export default function (pi: ExtensionAPI) {
     code: number | null;
     status: "running" | "done";
     detached: boolean;
+    pid?: number;
+    rediscovered?: boolean;
   };
   const childJobs = new Map<string, ChildJob>();
+  // the widget tick that keeps the child progress rows live, started with the first running child
+  let childTickTimer: ReturnType<typeof setInterval> | undefined;
   // a finished job is history, and a session that runs children all day cannot keep every one of them
   const CHILD_HISTORY = 8;
   // a chatty child streams for as long as it runs, so only the tail it ends on is kept
   const CHILD_OUT_KEEP = 65_536;
+  // the tool-call window shows a bounded tail of the child's activity, enough to follow without swallowing the transcript
+  const WINDOW_LINES = 16;
+
+  // scratch space under the system temp dir, one dir per user so hosts with several users do not mix children
+  function childSessionDir(): string {
+    return join(tmpdir(), "pi-slice-of-pi", String(process.getuid?.() ?? 0), "children");
+  }
+
+  // pi names a sidecar file with a timestamp prefix and the session id as a suffix, so a child is found by its id alone
+  function findChildSession(sid: string): string | undefined {
+    try {
+      const suffix = `_${sid}.jsonl`;
+      return readdirSync(childSessionDir()).find((f) => f.endsWith(suffix));
+    } catch {
+      return undefined;
+    }
+  }
+
+  function readChildTranscript(sid: string): string | undefined {
+    const file = findChildSession(sid);
+    if (!file) return undefined;
+    try {
+      return readFileSync(join(childSessionDir(), file), "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  function removeChildSession(sid: string): void {
+    const file = findChildSession(sid);
+    if (!file) return;
+    try {
+      unlinkSync(join(childSessionDir(), file));
+    } catch {
+      // a sidecar that is already gone or unreachable is not worth failing a prune over
+    }
+  }
+
+  // a child outlives a reload, the manifest on disk is what ties a surviving pid back to this session
+  function childManifestPath(sid: string): string {
+    return join(childSessionDir(), `${sid}.json`);
+  }
+
+  function writeChildManifest(sid: string, job: ChildJob): void {
+    try {
+      mkdirSync(childSessionDir(), { recursive: true });
+      writeFileSync(
+        childManifestPath(sid),
+        JSON.stringify({
+          sid,
+          owner: sessionId,
+          pid: job.pid,
+          startedAt: job.startedAt,
+          provider: job.provider,
+          modelId: job.modelId,
+          key: job.key,
+          task: job.task,
+          cwd: job.cwd,
+          cls: job.cls,
+        }),
+      );
+    } catch {
+      // scratch space is unavailable, the child runs as before and rediscovery simply finds nothing
+    }
+  }
+
+  function removeChildManifest(sid: string): void {
+    try {
+      unlinkSync(childManifestPath(sid));
+    } catch {
+      // a manifest that is already gone is not worth failing over
+    }
+  }
+
+  // pid alive and still a pi child, procfs guards against pid reuse, without it the pid check is all there is
+  function childAlive(pid: number | undefined): boolean {
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("pi");
+    } catch {
+      return true;
+    }
+  }
+
+  // killing is what a stuck child needs, SIGTERM gives it the chance to exit cleanly
+  function killChildJob(job: ChildJob): boolean {
+    if (job.status !== "running" || !job.pid) return false;
+    try {
+      process.kill(job.pid, "SIGTERM");
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  // a reloaded session finds children that outlived it, one manifest per child, adopted only by its owner
+  let rediscoverTimer: ReturnType<typeof setInterval> | undefined;
+  function rediscoverChildren(notify?: (msg: string, kind: "info" | "error") => void): void {
+    let files: string[];
+    try {
+      files = readdirSync(childSessionDir());
+    } catch {
+      return;
+    }
+    let adopted = 0;
+    for (const f of files) {
+      if (!f.endsWith(".json")) continue;
+      const sid = f.slice(0, -".json".length);
+      let m: any;
+      try {
+        m = JSON.parse(readFileSync(join(childSessionDir(), f), "utf8"));
+      } catch {
+        removeChildManifest(sid);
+        continue;
+      }
+      if (!m || m.owner !== sessionId) {
+        // another session's child is left alone, a dead pid is garbage from a session that never came back
+        if (m && !childAlive(m.pid)) removeChildManifest(sid);
+        continue;
+      }
+      if (childJobs.has(sid)) continue;
+      if (!childAlive(m.pid)) {
+        removeChildManifest(sid);
+        continue;
+      }
+      const job: ChildJob = {
+        id: sid,
+        provider: typeof m.provider === "string" ? m.provider : "unknown",
+        modelId: typeof m.modelId === "string" ? m.modelId : "",
+        key: typeof m.key === "string" ? m.key : `${m.provider}/${m.modelId}`,
+        task: typeof m.task === "string" ? m.task : "",
+        cwd: typeof m.cwd === "string" ? m.cwd : process.cwd(),
+        cls: classifyTaskText(typeof m.task === "string" ? m.task : ""),
+        startedAt: typeof m.startedAt === "number" ? m.startedAt : Date.now(),
+        out: "",
+        err: "",
+        code: null,
+        status: "running",
+        detached: true,
+        pid: m.pid,
+        rediscovered: true,
+      };
+      childJobs.set(sid, job);
+      // a peer must see through childSids that this child is ours, and dispatch must not stack a second child on its box
+      childKeys.set(sid, job.key);
+      reservedKeys.add(job.key);
+      adopted++;
+    }
+    if (adopted > 0) {
+      notify?.(`slice-of-pi: re-attached ${adopted} child(ren) that outlived the reload`, "info");
+      startRediscoverPoll();
+      renderWidget();
+    }
+  }
+
+  // rediscovered children have no close event to lean on, so liveness is polled until the last one ends
+  function startRediscoverPoll(): void {
+    if (rediscoverTimer) return;
+    rediscoverTimer = setInterval(() => {
+      let anyAlive = false;
+      for (const j of childJobs.values()) {
+        if (!j.rediscovered || j.status !== "running") continue;
+        if (childAlive(j.pid)) {
+          anyAlive = true;
+          continue;
+        }
+        j.status = "done";
+        j.finishedAt = Date.now();
+        removeChildManifest(j.id);
+        childKeys.delete(j.id);
+        reservedKeys.delete(j.key);
+        if (ctxRef) safeNotify(ctxRef, `slice-of-pi: rediscovered child ${j.id} ended`, "info");
+        pruneChildJobs();
+      }
+      renderWidget();
+      if (!anyAlive && rediscoverTimer) {
+        clearInterval(rediscoverTimer);
+        rediscoverTimer = undefined;
+      }
+    }, 5000);
+    rediscoverTimer.unref?.();
+  }
 
   // the eight most recent finished jobs are what fleet_results and the human still ask for
   function pruneChildJobs(): void {
     const done = [...childJobs.values()].filter((j) => j.status === "done");
     if (done.length <= CHILD_HISTORY) return;
     done.sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
-    for (const j of done.slice(CHILD_HISTORY)) childJobs.delete(j.id);
+    for (const j of done.slice(CHILD_HISTORY)) {
+      childJobs.delete(j.id);
+      removeChildSession(j.id);
+      removeChildManifest(j.id);
+    }
   }
 
   function keepTail(text: string, chunk: string): string {
@@ -1893,18 +2106,44 @@ export default function (pi: ExtensionAPI) {
     };
     childJobs.set(job.id, job);
     const done = new Promise<{ text: string; code: number | null }>((resolveP, reject) => {
-      const child = spawn(bin, ["-p", "--no-session", "--no-extensions", "--model", `${model.provider}/${model.id}`, "--", task], {
+      // a child keeps a session sidecar in scratch space so the children view can show its tool calls
+      const sessionArgs: string[] = [];
+      try {
+        mkdirSync(childSessionDir(), { recursive: true });
+        sessionArgs.push("--session-id", childSid, "--session-dir", childSessionDir());
+      } catch {
+        // scratch space is unavailable, the child runs as before and the view falls back to its stdout tail
+      }
+      const child = spawn(bin, ["-p", "--no-extensions", ...sessionArgs, "--model", `${model.provider}/${model.id}`, "--", task], {
         cwd,
         // a child that announces itself carries our lineage, so peers attribute it to this session
         env: process.env,
+        // pi -p waits for stdin EOF when stdin is a pipe, an unclosed stdin pipe would hang the child forever
+        stdio: ["ignore", "pipe", "pipe"],
       });
+      job.pid = child.pid;
+      // the manifest is how a reloaded session finds this child still running
+      writeChildManifest(childSid, job);
       let lastPush = 0;
       child.stdout?.on("data", (d) => {
         job.out = keepTail(job.out, String(d));
         const now = Date.now();
         if (onUpdate && now - lastPush > 2000) {
           lastPush = now;
-          onUpdate({ content: [{ type: "text", text: `subagent on ${model.provider}/${model.id} running\u2026\n${job.out.slice(-2000)}` }], details: undefined });
+          const transcript = readChildTranscript(job.id);
+          onUpdate({
+            content: [{ type: "text", text: `subagent on ${model.provider}/${model.id} running\u2026\n${job.out.slice(-2000)}` }],
+            details: {
+              kind: "subagent",
+              provider: model.provider,
+              model: model.id,
+              taskClass: cls,
+              running: true,
+              elapsedMs: now - job.startedAt,
+              lastTool: lastToolName(transcript),
+              lines: childBodyLines(job.out, job.err, transcript).slice(-WINDOW_LINES),
+            },
+          });
         }
       });
       child.stderr?.on("data", (d) => {
@@ -1915,6 +2154,7 @@ export default function (pi: ExtensionAPI) {
         job.finishedAt = Date.now();
         pruneChildJobs();
         childKeys.delete(childSid);
+        removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse();
         reject(e);
@@ -1925,12 +2165,152 @@ export default function (pi: ExtensionAPI) {
         job.finishedAt = Date.now();
         pruneChildJobs();
         childKeys.delete(childSid);
+        removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse(); // the work finished on our box, recently
         resolveP({ text: job.out.trim() || (job.err.trim() ? `stderr:\n${job.err.trim()}` : "(no output)"), code });
       });
     });
     return { job, done };
+  }
+
+  // the children view, one toggle shared by alt+s and /lease children
+  let childViewClose: (() => void) | undefined;
+
+  function toggleChildView(ctx: ExtensionContext): void {
+    if (childViewClose) {
+      childViewClose();
+      return;
+    }
+    if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+      ctx.ui.notify("slice-of-pi: the children view needs TUI mode, fleet_results prints the jobs", "info");
+      return;
+    }
+    if (childJobs.size === 0) {
+      ctx.ui.notify("slice-of-pi: no subagents started this session", "info");
+      return;
+    }
+    void ctx.ui
+      .custom(
+        (tui, theme, keybindings, done) => {
+          let selKey: string | undefined;
+          let scrollKey: string | undefined;
+          let scrollY = 0;
+          let closed = false;
+          let timer: ReturnType<typeof setInterval> | undefined;
+          const stop = (): void => {
+            if (timer) clearInterval(timer);
+            timer = undefined;
+          };
+          const close = (): void => {
+            if (closed) return;
+            closed = true;
+            stop();
+            if (childViewClose === close) childViewClose = undefined;
+            done(undefined);
+          };
+          // the transcript only moves when an entry finishes, so a slow poll keeps the view live
+          timer = setInterval(() => {
+            try {
+              tui.requestRender();
+            } catch {
+              // the ui is gone, the view stops itself and there is nothing left to clean up
+              closed = true;
+              stop();
+              if (childViewClose === close) childViewClose = undefined;
+            }
+          }, 500);
+          timer.unref?.();
+          childViewClose = close;
+          const sortedJobs = (): ChildJob[] => [...childJobs.values()].sort((a, b) => a.startedAt - b.startedAt);
+          return {
+            render(width: number): string[] {
+              const jobs = sortedJobs();
+              if (jobs.length === 0) return ["no subagents left to show"];
+              let index = jobs.findIndex((j) => j.id === selKey);
+              if (index < 0) {
+                // the selected job is gone or none is selected, prefer a running job, else the newest
+                const running = jobs.filter((j) => j.status === "running").pop();
+                index = running ? jobs.indexOf(running) : jobs.length - 1;
+                selKey = jobs[index].id;
+              }
+              const job = jobs[index];
+              if (job.id !== scrollKey) {
+                scrollY = 0;
+                scrollKey = job.id;
+              }
+              const elapsed = Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt);
+              const state = job.status === "running" ? `running ${durOf(elapsed)}` : `exit ${job.code ?? "?"} \u00b7 ${durOf(elapsed)}`;
+              const stateColor: "success" | "muted" | "error" =
+                job.status === "running" ? "success" : job.code === 0 ? "muted" : "error";
+              const fit = (s: string): string => (s.length > width - 2 ? s.slice(0, width - 3) + "\u2026" : s);
+              const head = `\u26d1 subagent ${index + 1}/${jobs.length} \u00b7 ${job.provider}/${job.modelId} \u00b7 class ${job.cls}`;
+              const maxHead = Math.max(8, width - 5 - state.length);
+              const headFit = head.length > maxHead ? head.slice(0, maxHead - 1) + "\u2026" : head;
+              const sep = theme.fg("borderMuted", "\u2500".repeat(Math.max(8, Math.min(width - 4, 72))));
+              const rows = typeof process.stdout.rows === "number" && process.stdout.rows > 0 ? process.stdout.rows : 24;
+              const all = childBodyLines(job.out, job.err, readChildTranscript(job.id));
+              const viewH = Math.max(4, rows - 6);
+              const win = scrollWindow(all, viewH, scrollY);
+              scrollY = win.scrollY;
+              const body = win.body;
+              const pos = win.pos;
+              return [
+                `${theme.fg("accent", headFit)} \u00b7 ${theme.fg(stateColor, state)}`,
+                `${theme.fg("muted", "task:")} ${fit(clip(job.task, 100))}`,
+                sep,
+                ...body.map((l) => fit(l)),
+                sep,
+                theme.fg("dim", `tab switch \u00b7 \u2191\u2193 scroll${pos} \u00b7 k kill \u00b7 alt+s or esc close`),
+              ];
+            },
+            handleInput(data: string): void {
+              if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, "alt+s")) {
+                close();
+                return;
+              }
+              if (data === "k") {
+                const jobs = sortedJobs();
+                let i = jobs.findIndex((j) => j.id === selKey);
+                if (i < 0) i = jobs.length - 1;
+                const job = jobs[i];
+                if (!job) return;
+                if (killChildJob(job)) {
+                  if (ctxRef) safeNotify(ctxRef, `slice-of-pi: SIGTERM sent to child #${i + 1} ${job.id}`, "info");
+                  tui.requestRender();
+                }
+                return;
+              }
+              // tab cycles the selected child, up and down scroll its transcript
+              if (data === "\t") {
+                const jobs = sortedJobs();
+                if (jobs.length === 0) return;
+                let i = jobs.findIndex((j) => j.id === selKey);
+                if (i < 0) i = jobs.length - 1;
+                selKey = jobs[(i + 1) % jobs.length].id;
+                tui.requestRender();
+                return;
+              }
+              const up = keybindings.matches(data, "tui.select.up");
+              const down = keybindings.matches(data, "tui.select.down");
+              if (!up && !down) return;
+              const step = 3;
+              scrollY = up ? scrollY + step : Math.max(0, scrollY - step);
+              tui.requestRender();
+            },
+            invalidate(): void {},
+            dispose(): void {
+              try {
+                close();
+              } catch {
+                // the ui is already gone, there is nothing left to clean up
+              }
+            },
+          };
+        },
+        { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "center", margin: 0 } },
+      )
+      .catch(() => {});
   }
 
   // hand a child to the extension rather than to the turn, so the call can return while it runs
@@ -1945,7 +2325,7 @@ export default function (pi: ExtensionAPI) {
   function deliverChild(job: ChildJob, r: { text: string; code: number | null }): void {
     pi.sendMessage({
       customType: "fleet-child-result",
-      content: `[child ${job.provider}/${job.modelId} \u00b7 task class ${job.cls} \u00b7 exit ${r.code ?? "ended"}]\n\n${r.text.slice(0, 20000)}`,
+      content: `[child ${job.provider}/${job.modelId} \u00b7 task class ${job.cls} \u00b7 exit ${r.code ?? "ended"} \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]\n\n${r.text.slice(0, 20000)}`,
       display: true,
     });
     renderWidget();
@@ -2087,6 +2467,35 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // the live window a fleet child streams into, a plain Component like the children view returns
+  function childWindow(build: (width: number) => string[]): Component {
+    return { render: (width: number) => build(width), invalidate(): void {} };
+  }
+  function contentLines(result: { content?: unknown }): string[] {
+    const content = Array.isArray(result.content) ? result.content : [];
+    return content
+      .map((c) => (c && typeof c === "object" && (c as { type?: string }).type === "text" ? String((c as { text?: string }).text ?? "") : ""))
+      .filter((t) => t.length > 0);
+  }
+  // defensive because details is a union across a call's dispatch, wait, error and off paths
+  type FleetWin = {
+    kind?: string;
+    provider?: string;
+    model?: string;
+    taskClass?: string;
+    running?: boolean;
+    detached?: boolean;
+    exit?: number | null;
+    stillRunning?: boolean;
+    elapsedMs?: number;
+    lastTool?: string;
+    lines?: string[];
+    jobId?: string;
+    total?: number;
+    notRun?: number;
+    children?: { provider?: string; model?: string; taskClass?: string; running?: boolean; detached?: boolean; exit?: number | null; lastTool?: string; jobId?: string }[];
+  };
+
   pi.registerTool({
     name: "fleet_subagent",
     label: "Fleet subagent",
@@ -2112,6 +2521,43 @@ export default function (pi: ExtensionAPI) {
       "If nothing is idle, say the fleet is busy and do the work yourself, the Subagents row is a human setting and you do not change it.",
     ],
     parameters: subagentSchema,
+    renderCall(args, theme, _context) {
+      const a = (args ?? {}) as { task?: unknown; wait?: unknown; task_class?: unknown };
+      const cls = a.task_class && a.task_class !== "auto" ? String(a.task_class) : "auto";
+      return childWindow(() => [
+        `${theme.fg("accent", "\u26d1 fleet_subagent")} \u00b7 ${theme.fg("muted", `class ${cls} \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
+        theme.fg("muted", `  task: ${clip(String(a.task ?? ""), 90)}`),
+      ]);
+    },
+    renderResult(result, _options, theme, _context) {
+      const d = result.details as FleetWin | undefined;
+      return childWindow(() => {
+        if (!d || d.kind !== "subagent") return contentLines(result);
+        const head = `\u26d1 ${d.provider}/${d.model}`;
+        let state: string;
+        let color: "success" | "muted" | "error";
+        if (d.detached) {
+          state = `dispatched${d.jobId ? ` \u00b7 job ${d.jobId}` : ""}`;
+          color = "muted";
+        } else if (d.running) {
+          state = `running ${durOf(d.elapsedMs ?? 0)}${d.lastTool ? ` \u00b7 ${d.lastTool}` : ""}`;
+          color = "success";
+        } else if (d.stillRunning) {
+          state = "wait released \u00b7 still running";
+          color = "muted";
+        } else {
+          state = `exit ${d.exit ?? "?"}${d.elapsedMs !== undefined ? ` \u00b7 ${durOf(d.elapsedMs)}` : ""}`;
+          color = d.exit === 0 ? "muted" : "error";
+        }
+        const lines = [`${theme.fg("accent", head)} \u00b7 ${theme.fg("muted", `class ${d.taskClass ?? "?"}`)} \u00b7 ${theme.fg(color, state)}`];
+        const body = d.lines ?? [];
+        if (body.length) {
+          lines.push(theme.fg("borderMuted", "\u2500".repeat(24)));
+          for (const l of body) lines.push(l);
+        }
+        return lines;
+      });
+    },
     async execute(toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       const task = String(params.task ?? "");
@@ -2163,7 +2609,7 @@ export default function (pi: ExtensionAPI) {
                 text: `dispatched to ${model.provider}/${model.id} (task class ${cls}), job ${job.id}. Results arrive as a follow-up when it finishes, fleet_results prints what is in flight.`,
               },
             ],
-            details: { jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, detached: true },
+            details: { kind: "subagent", jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, detached: true },
           };
         }
         const r = await waitOrRelease(done, job, Number(params.wait_seconds ?? 600) * 1000);
@@ -2172,12 +2618,13 @@ export default function (pi: ExtensionAPI) {
           : "";
         const head = r.gaveUp
           ? `ran ${model.provider}/${model.id} for ${Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`
-          : `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " \u00b7 OWN SLOT" : ""})]`;
+          : `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " \u00b7 OWN SLOT" : ""}) \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]`;
         return {
           // a wait that released is not a failure, the child is still going and reports itself later
           isError: r.code !== 0 && !r.gaveUp,
           content: [{ type: "text", text: `${head}\n\n${r.text}${caveat}` }],
           details: {
+            kind: "subagent",
             provider: model.provider,
             model: model.id,
             cwd: params.cwd || ctx.cwd,
@@ -2186,6 +2633,9 @@ export default function (pi: ExtensionAPI) {
             score: chosen?.score,
             locality: chosen?.kind,
             stillRunning: r.gaveUp === true,
+            running: false,
+            elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+            lines: childBodyLines(job.out, job.err, readChildTranscript(job.id)).slice(-WINDOW_LINES),
           },
         };
       } catch (e) {
@@ -2221,6 +2671,44 @@ export default function (pi: ExtensionAPI) {
       "Synthesize the results yourself and say which parts came from a child rather than from your own reading.",
     ],
     parameters: batchSchema,
+    renderCall(args, theme, _context) {
+      const a = (args ?? {}) as { tasks?: unknown[]; wait?: unknown };
+      const tasks = Array.isArray(a.tasks) ? a.tasks : [];
+      return childWindow(() => [
+        `${theme.fg("accent", "\u26d1 fleet_batch")} \u00b7 ${theme.fg("muted", `${tasks.length} task(s) \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
+      ]);
+    },
+    renderResult(result, _options, theme, _context) {
+      const d = result.details as FleetWin | undefined;
+      return childWindow(() => {
+        if (!d || d.kind !== "batch") return contentLines(result);
+        const total = d.total ?? d.children?.length ?? 0;
+        const state = d.running ? "running" : "done";
+        const lines = [
+          `${theme.fg("accent", "\u26d1 fleet_batch")} \u00b7 ${theme.fg("muted", `${total} task(s), ${d.notRun ?? 0} not run`)} \u00b7 ${theme.fg(d.running ? "success" : "muted", state)}`,
+        ];
+        const children = d.children ?? [];
+        if (children.length) {
+          lines.push(theme.fg("borderMuted", "\u2500".repeat(24)));
+          for (const c of children) {
+            let st: string;
+            let col: "success" | "muted" | "error";
+            if (c.detached) {
+              st = `dispatched${c.jobId ? ` \u00b7 job ${c.jobId}` : ""}`;
+              col = "muted";
+            } else if (c.running) {
+              st = `running${c.lastTool ? ` \u00b7 ${c.lastTool}` : ""}`;
+              col = "success";
+            } else {
+              st = `exit ${c.exit ?? "?"}`;
+              col = c.exit === 0 ? "muted" : "error";
+            }
+            lines.push(`  ${theme.fg("muted", `${c.provider}/${c.model}`)} \u00b7 ${theme.fg("muted", c.taskClass ?? "?")} \u00b7 ${theme.fg(col, st)}`);
+          }
+        }
+        return lines;
+      });
+    },
     async execute(toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       if (subagentMode === "off") {
@@ -2252,11 +2740,33 @@ export default function (pi: ExtensionAPI) {
         };
       }
       renderWidget();
+      // the batch window aggregates every child's live state into one push, children report through startChild's onUpdate
+      const live = new Map<string, { provider: string; model: string; cls: TaskClass; startedAt: number; lastTool?: string }>();
+      const pushBatch = (): void => {
+        if (!onUpdate) return;
+        const children = [...live.values()].map((c) => ({
+          provider: c.provider,
+          model: c.model,
+          taskClass: c.cls,
+          elapsedMs: Date.now() - c.startedAt,
+          lastTool: c.lastTool,
+        }));
+        onUpdate({
+          content: [{ type: "text", text: `fleet_batch: ${children.length} child(ren) running\u2026` }],
+          details: { kind: "batch", running: true, total: picked.length, notRun: skipped.length, children },
+        });
+      };
       const runOne = async (p: (typeof picked)[number], i: number) => {
         const { model: m, key, q, cls } = p;
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
         p.sid = childSid;
-        const { job, done } = startChild(m, String(q.task ?? ""), String(q.cwd ?? "") || ctx.cwd, cls, childSid);
+        live.set(childSid, { provider: m.provider, model: m.id, cls, startedAt: Date.now() });
+        const { job, done } = startChild(m, String(q.task ?? ""), String(q.cwd ?? "") || ctx.cwd, cls, childSid, (r) => {
+          const entry = live.get(childSid);
+          const lastTool = (r.details as { lastTool?: string } | undefined)?.lastTool;
+          if (entry && lastTool) entry.lastTool = lastTool;
+          pushBatch();
+        });
         if (params.wait !== true) {
           detachChild(job, done);
           return { m, cls, code: null, out: "", err: false, job };
@@ -2296,9 +2806,13 @@ export default function (pi: ExtensionAPI) {
               },
             ],
             details: {
+              kind: "batch",
+              running: true,
               dispatched: results.map((r) => ({ jobId: r.job.id, provider: r.m.provider, model: r.m.id, taskClass: r.cls })),
               notRun: skipped.length,
               subagents: subagentMode,
+              total: picked.length,
+              children: results.map((r) => ({ provider: r.m.provider, model: r.m.id, taskClass: r.cls, detached: true, jobId: r.job.id })),
             },
           };
         }
@@ -2306,9 +2820,13 @@ export default function (pi: ExtensionAPI) {
           isError: results.some((r) => r.err),
           content: [{ type: "text", text: `${results.length} task(s) ran in parallel, ${skipped.length} not run\n\n${blocks.join("\n\n---\n\n")}` }],
           details: {
+            kind: "batch",
+            running: false,
             ran: results.map((r) => ({ provider: r.m.provider, model: r.m.id, exit: r.code, taskClass: r.cls })),
             notRun: skipped.length,
             subagents: subagentMode,
+            total: picked.length,
+            children: results.map((r) => ({ provider: r.m.provider, model: r.m.id, taskClass: r.cls, exit: r.code, detached: false })),
           },
         };
       } finally {
@@ -2557,7 +3075,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
   // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
   pi.registerCommand("lease", {
     description:
-      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · status",
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · children [kill <#>] · status",
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const raw = args.trim();
@@ -2638,11 +3156,28 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
           await dispatchSubagent(ctx, tail);
           return;
         }
+        if (which === "children") {
+          if (lower.startsWith("kill")) {
+            // the numbers are the ones the children view shows, oldest first
+            const jobs = [...childJobs.values()].sort((a, b) => a.startedAt - b.startedAt);
+            const n = Number(lower.slice(4).trim());
+            const job = jobs[n - 1];
+            if (!job) {
+              ctx.ui.notify("usage: /lease children kill <#>, the numbers the children view shows", "info");
+              return;
+            }
+            if (killChildJob(job)) ctx.ui.notify(`slice-of-pi: SIGTERM sent to child #${n} ${job.id}`, "info");
+            else ctx.ui.notify(`slice-of-pi: child #${n} ${job.id} is not running`, "info");
+            return;
+          }
+          toggleChildView(ctx);
+          return;
+        }
         if (which === "status") {
           leaseStatus(ctx);
           return;
         }
-        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | subagents | autolease | queue | dispatch | status — got "${head}"`, "error");
+        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | subagents | autolease | queue | dispatch | children | status — got "${head}"`, "error");
         return;
       }
 
@@ -2737,6 +3272,20 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
       renderWidget();
     },
   });
+
+  // the view is a key away and shares one toggle with /lease children
+  // alt+s only, ctrl+shift+s is eaten by most terminals before pi sees it
+  // the guard keeps a pi that predates the shortcut API loading the rest of the extension
+  if (typeof pi.registerShortcut === "function") {
+    for (const key of ["alt+s"] as const) {
+      pi.registerShortcut(key, {
+        description: "Toggle the subagent transcript view",
+        handler: (ctx) => {
+          toggleChildView(ctx);
+        },
+      });
+    }
+  }
 
   // one place that reports every flag and the claim, so there is no per-flag status command to remember
   function leaseStatus(ctx: ExtensionCommandContext): void {
@@ -3013,6 +3562,8 @@ ${r.text}`,
 
   pi.on("session_start", async (_event, ctx) => {
     ctxRef = ctx;
+    // children outlive a reload, adopt the ones whose manifest names this session
+    rediscoverChildren((msg, kind) => safeNotify(ctx, msg, kind));
     try {
       for (const e of ctx.sessionManager.getEntries() as any[]) {
         if (e?.type === "custom" && isEntryType(e?.customType, "lease")) {
@@ -3088,6 +3639,8 @@ ${r.text}`,
     agentActive = false;
     leaseExpired = false;
     childKeys.clear();
+    if (childTickTimer) clearInterval(childTickTimer);
+    childTickTimer = undefined;
     // peers poll /lease over keep-alive connections, so close alone waits for those sockets to idle out and holds the port
     // dropping them makes this session's claim disappear at once and frees the port for the next session here
     // children are not killed, since SIGKILL mid-request corrupts KV cache state on a shared box

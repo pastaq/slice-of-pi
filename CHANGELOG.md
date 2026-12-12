@@ -4,6 +4,18 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.5.0] - 2026-12-12
+
+### Features
+
+- watch subagent output live in a children view
+- add pure transcript helpers for the children view
+
+### Chores
+
+- document the subagent children view
+- cover the children view and its scroll window
+
 ## [0.4.0] - 2026-12-11
 
 ### Features

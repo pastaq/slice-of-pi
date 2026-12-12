@@ -29,6 +29,7 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
+| `/lease children` | the transcript view of this session's subagents, alt+s toggles it, up and down switch jobs, k kills the selected child, `children kill <#>` kills by the number the view shows |
 | `/lease status` | every flag, the claim, and the last ranking |
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
@@ -69,6 +70,15 @@ The line above the editor carries the same state:
 `slot:` is the box this conversation runs on and it is live rather than poll-stale, because the session's
 own turn or one of its children on that server reads busy at once.
 
+While subagents run the widget grows rows below it, one per running child with its elapsed time and latest
+tool call, then the view hint, then the count:
+
+```
+⚙ box_a/Model-Alpha · 2m14s · bash
+View subagent output with Alt+S
+1 subagent(s)
+```
+
 ## Delegation
 
 Every turn carries a live `fleet` section in the system prompt, built from current slot state, so it
@@ -77,6 +87,17 @@ what belongs on a slot. The argument is economics, a local read costs nothing wh
 model run, so the steps that have to think go out and free local I/O stays local. One fan-out
 call is cheaper than the local grind it replaces, which is why `fleet_batch` exists. A dispatch is detached,
 the call returns a job id, your turn keeps running, and the finished child reports itself as a follow-up.
+
+A child's work is watchable while it runs. Every child keeps a session sidecar in scratch space under the
+system temp dir, the widget tracks each running child's elapsed time and latest tool call, and alt+s or `/lease children` opens a full-screen themed view of the selected child: tool calls,
+results and text as each step finishes, up and down switch jobs, k sends SIGTERM to the selected child, esc
+closes. The fleet_subagent and fleet_batch tool calls render the same window inline, so a running child's
+progress is in the session without opening the view. Transcripts are pruned with the job history, and a child
+whose sidecar is missing shows its stdout
+tail instead. `/lease children kill <#>` does the same by the number the view shows, which is what a stuck
+child needs. A child also outlives a reload. Every spawn leaves a small manifest in the same scratch dir, and
+the session that spawned it re-attaches the survivors at startup, names them in one notice, and polls until
+the last one ends.
 
 A bound on local tool calls was implemented, measured, and removed. A capable model delegated on its
 own with no refusals and did its cheap reads locally, a weak one answered a refusal by writing a very

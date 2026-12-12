@@ -120,6 +120,10 @@ cannot be unstored, only rewritten.
   poll, and moves when a box frees. Cloud and API models are never landing spots.
 - Nothing spawns on its own. The three spawn paths are `fleet_subagent`, `fleet_batch`, and `/lease dispatch`
   when a human types, and the queue self-starts queued work when a slot frees without ever inventing a task.
+- A child outlives a reload. Every spawn writes a manifest beside its sidecar in scratch space, the owner
+  session re-attaches only the manifests naming it, liveness is a pid check against procfs, and adopted
+  children are polled until the last one ends. `k` in the children view and `/lease children kill <#>` send
+  SIGTERM to a stuck child and nothing more.
 - A parked session never sends the human's prompts, there is no flag that releases the hold, the park is
   itself the answer. Slash commands always pass, and the departure memory is forgotten when the claim ends, so a
   later claim by the same session is judged afresh.
@@ -160,6 +164,7 @@ cannot be unstored, only rewritten.
 |---|---|
 | `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, and the three tools |
 | `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
+| `extension/transcript.ts` | the children view, widget child rows, sidecar transcript parsing and body lines, pure |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
 | `test/` | eight suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
 

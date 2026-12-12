@@ -5,9 +5,14 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import { fingerprintProps, queueCounts } from "../extension/scoring.ts";
+import { childBodyLines, childWidgetLines, clip, durOf, lastToolName, parseTranscript, scrollWindow, transcriptLines } from "../extension/transcript.ts";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { foreignAnnounce, sleep } from "./harness.mjs";
+import { foreignAnnounce, readLease, sleep } from "./harness.mjs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 const STUB = fileURLToPath(new URL("./stub-pi.sh", import.meta.url));
 
@@ -75,6 +80,7 @@ async function main() {
   const handlers = {};
   const commands = {};
   const tools = {};
+  const shortcuts = {};
   const widgets = [];
   const notes = [];
   const sent = [];
@@ -100,6 +106,7 @@ async function main() {
   const pi = {
     on: (ev, fn) => (handlers[ev] ||= []).push(fn),
     registerCommand: (n, c) => (commands[n] = c),
+    registerShortcut: (n, s) => (shortcuts[n] = s),
     registerTool: (t) => (tools[t.name] = t),
     appendEntry: () => {},
     sendMessage: (m) => sent.push(m),
@@ -357,10 +364,165 @@ async function main() {
   const rows = history.slice(finishedAt).split("\n").filter((l) => l.startsWith("  ")).length;
   assert.ok(rows <= 8, "at most eight finished jobs survive, got " + rows);
 
+  // 13, the children view renders a sidecar transcript and falls back to the child's stdout tail
+  const entryLine = (o) => JSON.stringify(o);
+  const assistantLine = (blocks) => entryLine({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: blocks } });
+  const resultLine = (name, ms, text, isError) =>
+    entryLine({ type: "message", message: { role: "toolResult", toolCallId: "call-1", toolName: name, isError: isError === true, durationMs: ms, content: [{ type: "text", text }] } });
+  const sidecar = [
+    entryLine({ type: "session", id: "verify-child-13" }),
+    assistantLine([{ type: "thinking", thinking: "invented thought" }]),
+    assistantLine([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "notes/model-a.md", limit: 20 } }, { type: "toolCall", id: "call-2", name: "bash", arguments: { command: "npm test" } }]),
+    resultLine("read", 18, "invented file text", false),
+    resultLine("bash", 8400, "3 passed", false),
+    "not json at all",
+    assistantLine([{ type: "text", text: "the child is done" }]),
+  ].join("\n");
+  const viewLines = transcriptLines(parseTranscript(sidecar));
+  assert.deepEqual(
+    viewLines,
+    [
+      "\u25b8 thinking  invented thought",
+      "\u25b8 tool  read  {\"path\":\"notes/model-a.md\",\"limit\":20}",
+      "\u25b8 tool  bash  {\"command\":\"npm test\"}",
+      "\u21b3 read \u00b7 18ms \u00b7 invented file text",
+      "\u21b3 bash \u00b7 8400ms \u00b7 3 passed",
+      "\u25b8 text  the child is done",
+    ],
+    "the view renders tool calls, results and text in order, got: " + JSON.stringify(viewLines),
+  );
+  const errSidecar =
+    assistantLine([{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "false" } }]) + "\n" + resultLine("bash", 5, "command failed", true);
+  assert.deepEqual(
+    transcriptLines(parseTranscript(errSidecar)),
+    ["\u25b8 tool  bash  {\"command\":\"false\"}", "\u21b3 bash \u00b7 5ms \u00b7 error \u00b7 command failed"],
+    "a failed tool call reads as an error, got: " + JSON.stringify(transcriptLines(parseTranscript(errSidecar))),
+  );
+  assert.equal(parseTranscript('{"type":"message","message":{"role":"user","content":"hi"}}\nbroken\n\n').length, 1, "a malformed line is skipped, the rest parses");
+  assert.equal(clip("  a\n  b  ", 10), "a b", "clip collapses whitespace");
+  assert.equal(clip("x".repeat(20), 5), "xxxx\u2026", "clip truncates with an ellipsis");
+  assert.deepEqual(childBodyLines("", "", undefined), ["no output yet, the child writes its answer when it finishes"], "no sidecar and no output says so");
+  assert.deepEqual(childBodyLines("the final answer", "", undefined), ["the final answer"], "the stdout tail stands in for a missing sidecar");
+  assert.deepEqual(childBodyLines("", "stderr text", undefined), ["stderr text"], "stderr stands in when stdout is empty");
+  assert.deepEqual(
+    childBodyLines("", "", '{"type":"message","message":{"role":"user","content":"hi"}}'),
+    ["no activity yet, entries appear as each step finishes"],
+    "a transcript with no viewable entries says so",
+  );
+  assert.equal(childBodyLines("old stdout", "", sidecar).length, 6, "the sidecar wins over the stdout tail");
+  assert.ok(shortcuts["alt+s"], "the children view registers alt+s as the terminal fallback");
+
+  // 14, the widget rows a running child adds, one progress row each, the hint, then the count
+  assert.deepEqual(childWidgetLines([]), [], "no running children add no lines");
+  assert.deepEqual(
+    childWidgetLines([{ label: "box_a/Model-Alpha", elapsedMs: 134_000, lastTool: "bash" }]),
+    ["\u2699 box_a/Model-Alpha \u00b7 2m14s \u00b7 bash", "View subagent output with Alt+S", "1 subagent(s)"],
+    "one running child gets a progress row, the hint, then the count",
+  );
+  assert.deepEqual(
+    childWidgetLines([
+      { label: "box_a/Model-Alpha", elapsedMs: 45_000 },
+      { label: "box_b/Gamma-Instruct", elapsedMs: 3_720_000 },
+    ]),
+    [
+      "\u2699 box_a/Model-Alpha \u00b7 45s",
+      "\u2699 box_b/Gamma-Instruct \u00b7 1h02m",
+      "View subagent output with Alt+S",
+      "2 subagent(s)",
+    ],
+    "a child without a tool yet shows no tool, one hint serves all children",
+  );
+  assert.equal(durOf(9_000), "9s", "under a minute reads in seconds");
+  assert.equal(durOf(3_720_000), "1h02m", "over an hour reads in hours and minutes");
+
+  // the overlay scroll window clamps and reports a position
+  const ten = Array.from({ length: 10 }, (_, i) => `l${i}`);
+  assert.deepEqual(scrollWindow(["a", "b", "c"], 5, 0), { body: ["a", "b", "c"], pos: "", scrollY: 0 }, "content that fits shows whole with no position");
+  assert.deepEqual(scrollWindow(ten, 4, 0), { body: ["l6", "l7", "l8", "l9"], pos: " 7-10/10", scrollY: 0 }, "scroll zero shows the latest window");
+  assert.deepEqual(scrollWindow(ten, 4, 6), { body: ["l0", "l1", "l2", "l3"], pos: " 1-4/10", scrollY: 6 }, "scroll to the max shows the oldest window");
+  assert.deepEqual(scrollWindow(ten, 4, 100), { body: ["l0", "l1", "l2", "l3"], pos: " 1-4/10", scrollY: 6 }, "scroll past the max is clamped");
+  assert.deepEqual(scrollWindow(ten, 4, -5), { body: ["l6", "l7", "l8", "l9"], pos: " 7-10/10", scrollY: 0 }, "negative scroll is clamped to the bottom");
+  assert.equal(lastToolName(sidecar), "bash", "the last tool call of the sidecar is the latest activity");
+  assert.equal(lastToolName(assistantLine([{ type: "text", text: "hi" }])), undefined, "no tool call yet reads as undefined");
+  assert.equal(lastToolName(undefined), undefined, "a missing sidecar reads as undefined");
+
+  // 14b, the tool window renders the subagent's own transcript lines inline, which is the whole point
+  const winTheme = { fg: (_c, s) => s };
+  const renderWin = (tool, details) =>
+    tool.renderResult({ content: [{ type: "text", text: "plain fallback" }], details }, { expanded: true, isPartial: false }, winTheme, {}).render(100);
+  const subLines = renderWin(tools.fleet_subagent, {
+    kind: "subagent", provider: "box_a", model: "Model-Alpha", taskClass: "code",
+    running: true, elapsedMs: 65_000, lastTool: "bash", lines: ["\u25b8 tool  bash  {\"command\":\"npm test\"}"],
+  });
+  assert.ok(subLines.some((l) => /box_a\/Model-Alpha/.test(l) && /running/.test(l)), "a running subagent's window names the box and its state, got " + JSON.stringify(subLines));
+  assert.ok(subLines.includes("\u25b8 tool  bash  {\"command\":\"npm test\"}"), "the window carries the child's transcript lines, got " + JSON.stringify(subLines));
+  const batchLines = renderWin(tools.fleet_batch, {
+    kind: "batch", total: 2, notRun: 1, running: false,
+    children: [{ provider: "box_b", model: "Gamma-Instruct", taskClass: "code", exit: 0 }],
+  });
+  assert.ok(batchLines.some((l) => /box_b\/Gamma-Instruct/.test(l) && /exit 0/.test(l)), "a finished batch window lists each child and its exit, got " + JSON.stringify(batchLines));
+  assert.deepEqual(renderWin(tools.fleet_subagent, undefined), ["plain fallback"], "with no details the window falls back to the result text");
+  assert.ok(tools.fleet_subagent.renderCall({ task: "do a thing", task_class: "code" }, winTheme, {}).render(100).some((l) => /fleet_subagent/.test(l)), "the call window names the tool");
+
+  // 15, kill reaches a stuck child, the command takes the number the view shows and k kills the selected one
+  await sleep(4500); // every stub child above sleeps 4 seconds and has finished by now
+  await commands.lease.handler("children kill 1", ctx);
+  assert.ok(notes.some((n) => /is not running/.test(n)), "killing a finished child says so instead of pretending");
+  await commands.lease.handler("children kill 0", ctx);
+  assert.ok(notes.some((n) => /usage: \/lease children kill/.test(n)), "a number outside the view gets the usage line");
+  a.state.busy = false;
+  b.state.busy = false;
+  const heldChild = await tools.fleet_subagent.execute("t", { task: "hold the slot until the kill arrives" }, undefined, undefined, ctx);
+  const heldJob = heldChild.details;
+  assert.ok(heldJob?.jobId, "a live child exists to kill, got " + JSON.stringify(heldChild.details));
+  const childDir = join(tmpdir(), "pi-slice-of-pi", String(process.getuid?.() ?? 0), "children");
+  const manifestPath = join(childDir, `${heldJob.jobId}.json`);
+  assert.ok(existsSync(manifestPath), "the dispatched child left its manifest behind");
+  let overlay = undefined;
+  const realCustom = ctx.ui.custom;
+  ctx.ui.custom = (renderFn) => {
+    overlay = renderFn({ requestRender: () => {} }, { fg: (_c, s) => s }, { matches: (d, name) => d === "escape" && name === "tui.select.cancel" }, () => {});
+    return Promise.resolve(overlay);
+  };
+  await commands.lease.handler("children", ctx);
+  ctx.ui.custom = realCustom;
+  assert.ok(overlay, "the children view opens when a custom screen is offered");
+  overlay.handleInput("k"); // no selection yet, so k lands on the newest job, the one just dispatched
+  assert.ok(notes.some((n) => /SIGTERM sent to child #\d+/.test(n)), "k sends SIGTERM to the selected child");
+  let manifestGone = false;
+  for (let waited = 0; waited < 5000 && !manifestGone; waited += 100) {
+    await sleep(100);
+    manifestGone = !existsSync(manifestPath);
+  }
+  assert.ok(manifestGone, "the killed child closes and its manifest goes with it");
+
+  // 16, a child outlives a reload, its manifest on disk brings it back under the owner that spawned it
+  const leaseRec = await readLease(18870);
+  const dummy = spawn("bash", ["-c", "exec -a pi-fixture sleep 30"]);
+  const fixtureSid = "pi-rediscover-fixture";
+  const straySid = "pi-stray-fixture";
+  mkdirSync(childDir, { recursive: true });
+  writeFileSync(
+    join(childDir, `${fixtureSid}.json`),
+    JSON.stringify({ sid: fixtureSid, owner: leaseRec.sessionId, pid: dummy.pid, startedAt: Date.now(), provider: "box_a", modelId: "alpha.m", key: "box_a/alpha.m", task: "fixture", cwd: process.cwd() }),
+  );
+  writeFileSync(
+    join(childDir, `${straySid}.json`),
+    JSON.stringify({ sid: straySid, owner: "pi-someone-else-424242", pid: 999999999, startedAt: Date.now(), provider: "box_b", modelId: "beta.m", key: "box_b/beta.m", task: "stray", cwd: process.cwd() }),
+  );
+  for (const fn of handlers["session_start"] ?? []) await fn({ reason: "reload" }, ctx);
+  assert.ok(notes.some((n) => /re-attached 1 child/.test(n)), "the manifest of a live child is adopted at session start");
+  for (const fn of handlers["session_start"] ?? []) await fn({ reason: "reload" }, ctx);
+  assert.equal(notes.filter((n) => /re-attached/.test(n)).length, 1, "a second reload does not adopt the same child twice");
+  assert.ok(!existsSync(join(childDir, `${straySid}.json`)), "another session's manifest with a dead pid is garbage and is removed");
+  assert.ok(existsSync(join(childDir, `${fixtureSid}.json`)), "the adopted manifest stays for the next reload");
+  dummy.kill("SIGTERM");
+  rmSync(join(childDir, `${fixtureSid}.json`), { force: true });
+
   a.srv.close();
   b.srv.close();
   http.globalAgent.destroy?.();
-  console.log("delegate.test.mjs: all assertions passed (doctrine in prompt, tool invites, saturation is honest, no fleet no section, queue self-starts, one box per task, claims avoided, listing)");
+  console.log("delegate.test.mjs: all assertions passed (doctrine in prompt, tool invites, saturation is honest, no fleet no section, queue self-starts, one box per task, claims avoided, listing, kill reaches a stuck child, a reload re-attaches survivors)");
   process.exit(0);
 }
 

@@ -8,6 +8,9 @@ import http from "node:http";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fingerprintProps } from "../extension/scoring.ts";
+// harness.mjs pins SLICE_OF_PI_FLEET_KEY, so a fleetKey in the operator's own settings cannot make the
+// mock claims in this suite look unattributable, imported for that effect alone
+import "./harness.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // one sweep walks every discovered host across the whole announce range, so a tick can take

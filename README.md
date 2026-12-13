@@ -27,10 +27,10 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/lease set_lease <provider/model>` | claim that model and move onto it, naming the session pushed off by tag |
 | `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
-| `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it |
+| `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it, the choice is stored in the config file, another session names the providers it found at startup, a run through `pi-subagents` also shows in their own fleet view |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
-| `/lease children` | the transcript view of this session's subagents, alt+s toggles it, up and down switch jobs, k kills the selected child, `children kill <#>` kills by the number the view shows |
+| `/lease children` | the inspector for this session's subagents, `childShortcut` opens it when the native runner is selected, up and down pick a child, K and J scroll, Enter switches to the raw tail, s steers, i aborts, k kills, `children kill <#>` kills by the number the view shows |
 | `/lease status` | every flag, the claim, and the last ranking |
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
@@ -72,13 +72,11 @@ The line above the editor carries the same state:
 `slot:` is the box this conversation runs on and it is live rather than poll-stale, because the session's
 own turn or one of its children on that server reads busy at once.
 
-While subagents run the widget grows rows below it, one per running child with its elapsed time and latest
-tool call, then the view hint, then the count:
+The widget keeps only the fleet line, since per-child detail lives in the viewer. While children run the
+status bar gains the running count and the chord that opens the view:
 
 ```
-⚙ box_a/Model-Alpha · 2m14s · bash
-View subagent output with Alt+S
-1 subagent(s)
+subagents 2 running · view alt+s
 ```
 
 ## Delegation
@@ -91,15 +89,23 @@ call is cheaper than the local grind it replaces, which is why `fleet_batch` exi
 the call returns a job id, your turn keeps running, and the finished child reports itself as a follow-up.
 
 A child's work is watchable while it runs. Every child keeps a session sidecar in scratch space under the
-system temp dir, the widget tracks each running child's elapsed time and latest tool call, and alt+s or `/lease children` opens a full-screen themed view of the selected child: tool calls,
-results and text as each step finishes, up and down switch jobs, k sends SIGTERM to the selected child, esc
-closes. The fleet_subagent and fleet_batch tool calls render the same window inline, so a running child's
+system temp dir, the status bar names the running count and the chord that opens the view, and `/lease children` opens a framed two-pane panel, centred over the editor with the
+key legend along the bottom, our roster of runs on the left and the output of the selected one on the right. Tool calls, results and text appear as each step finishes. up and down pick a
+child, K and J scroll, PageUp and PageDown page, Home and End jump, Enter switches to the raw stdout tail,
+s drafts a steering message with Tab choosing steer or follow-up, i asks the child to stop its turn, k sends
+SIGTERM, esc closes. Steering and abort reach a child we spawned, since we hold its channel, and a child
+adopted from an earlier session says so instead of pretending. The fleet_subagent and fleet_batch tool calls render the same window inline, so a running child's
 progress is in the session without opening the view. Transcripts are pruned with the job history, and a child
 whose sidecar is missing shows its stdout
 tail instead. `/lease children kill <#>` does the same by the number the view shows, which is what a stuck
 child needs. A child also outlives a reload. Every spawn leaves a small manifest in the same scratch dir, and
 the session that spawned it re-attaches the survivors at startup, names them in one notice, and polls until
-the last one ends.
+the last one ends. A child that had already finished is recovered from its own sidecar, so its answer arrives
+as a follow-up instead of sitting unread in scratch space, and the process behind it gets the one SIGTERM
+a normal finish sends so it cannot linger on its announce port holding a slot. Pi ends a child by closing
+its stdin, so a finished child is closed as soon as its answer is read and quitting pi closes every live
+child, while a reload leaves them running. A sidecar whose manifest is gone belongs to a session that never
+came back and is cleared at startup.
 
 A bound on local tool calls was implemented, measured, and removed. A capable model delegated on its
 own with no refusals and did its cheap reads locally, a weak one answered a refusal by writing a very
@@ -113,21 +119,25 @@ long reply out of recall. Refusing free local work to buy GPU time is backwards.
 { "fleetPortBase": 8790, "fleetPortSpan": 10, "pollMs": 5000, "leaseIdleMins": 30, "fleetProfiles": {} }
 ```
 
-`fleetProfiles` pins per-box quality and throughput when the live read is not enough. Env overrides
-are `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS`,
-`SLICE_OF_PI_SUBAGENT_PROVIDER` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+`fleetProfiles` pins per-box quality and throughput when the live read is not enough. `subagentProvider`
+names the runner children go through, and `/lease subagent_provider` writes the choice back to this file,
+so it survives a session. `childShortcut` names the chord that opens the children view, `alt+s` by default,
+and a chord pi cannot name falls back to that default rather than binding nothing. Env overrides are
+`SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS`,
+`SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`, and an
+env value beats the file.
 
 `GET /lease` is unauthenticated on the tailnet and publishes session id, version, pid, hostname, model and
 claim. It is how claims resolve across different `models.json` views.
 
 A session name and a working directory are never published and never printed, since a peer may be working
 on something confidential. Every surface that reports a holder, the eviction notice, a claim refusal, the
-widget, `/lease status`, `/rank` and `fleet_status`, names it as a short tag of its session id, `peer 3f9a`,
+status bar, `/lease status`, `/rank` and `fleet_status`, names it as a short tag of its session id, `peer 3f9a`,
 and a peer's raw fingerprint is never printed either.
 
 ## Tests
 
-`npm test` runs eight suites, each in its own child process with a bounded timeout, then the privacy
+`npm test` runs nine suites, each in its own child process with a bounded timeout, then the privacy
 gate. Types are checked by `npm run typecheck`, which needs `npm i` for typescript and the peer
 declarations, so it is a step of the release workflow rather than part of `npm test`. One suite on its own:
 

@@ -80,7 +80,7 @@ cannot be unstored, only rewritten.
 - Match established naming. Identity ids are `srv-<hash>`, lease keys are `<identity>/<model id>`, the address
   a poll answered through is the variant provider, the entry shown to the human is the canonical provider, and
   config keys are camelCase in `slice-of-pi.json`.
-- Every behaviour change gains a case in the matching suite. Eight suites plus leakcheck are the gate.
+- Every behaviour change gains a case in the matching suite. Nine suites plus leakcheck are the gate.
 
 ## Invariants that must not break
 
@@ -123,7 +123,10 @@ cannot be unstored, only rewritten.
 - A child outlives a reload. Every spawn writes a manifest beside its sidecar in scratch space, the owner
   session re-attaches only the manifests naming it, liveness is a pid check against procfs, and adopted
   children are polled until the last one ends. `k` in the children view and `/lease children kill <#>` send
-  SIGTERM to a stuck child and nothing more.
+  SIGTERM to a stuck child and nothing more. Pi ends an rpc child when its stdin closes, so EOF is the orderly
+  exit we use, one SIGTERM after eight seconds is the backstop, a finished child is closed once its answer is
+  read, and a quit closes every live child while a reload, new or resume leaves them running. A sidecar whose
+  manifest is gone is pruned at startup, since adoption drops the manifest of any pid that died.
 - A parked session never sends the human's prompts, there is no flag that releases the hold, the park is
   itself the answer. Slash commands always pass, and the departure memory is forgotten when the claim ends, so a
   later claim by the same session is judged afresh.
@@ -164,24 +167,27 @@ cannot be unstored, only rewritten.
 
 | Path | What |
 |---|---|
-| `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, and the fleet tools |
+| `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, the fleet tools, and the startup notice naming discovered subagent providers |
 | `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
-| `extension/transcript.ts` | the children view, widget child rows, sidecar transcript parsing and body lines, pure |
+| `extension/transcript.ts` | the children view, sidecar transcript parsing and body lines, pure |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
-| `test/` | eight suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
+| `test/` | nine suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
 
 ## Commands
 
 - `npm test` runs `test/run.mjs`, one child per suite so an open handle cannot hang the gate silently, then
   leakcheck. `npm pack --dry-run` prints the published file list.
 - One suite is `node --experimental-strip-types test/score.test.mjs`, the rest are `fit`, `park`, `identity`,
-  `leaseidle`, `naming`, `providers` and `smoke` as plain `node test/smoke.mjs`.
+  `leaseidle`, `naming`, `providers`, `transcript` and `smoke` as plain `node test/smoke.mjs`.
 - `timeout 240 pi -p "Reply with exactly: ok"` from a directory using this extension proves the real pi loader
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,
-  `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_CHILD_WAIT_MS`, `SLICE_OF_PI_LEASE_IDLE_MS` and
-  `SLICE_OF_PI_ALLOW_TAILNET_LEASE`. A config number that is not a number falls back to its
-  default rather than reaching a timer or a lease. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
+  `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_CHILD_WAIT_MS`, `SLICE_OF_PI_LEASE_IDLE_MS`,
+  `SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+  `/lease subagent_provider` writes `subagentProvider` back to that file read-modify-write, other keys
+  untouched, and an env value beats it. A config number that is not a number falls back to its
+  default rather than reaching a timer or a lease, and a `childShortcut` that is not a chord pi can name falls
+  back to `alt+s` rather than binding nothing. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
   test uses to watch a bounded wait release.
 - Read-only live checks are always allowed. `curl http://127.0.0.1:8790/lease` returns this session's own
   announce record, ports `8790` and up hold the other sessions on the host, and `fleet_status` shows the fleet
@@ -192,6 +198,10 @@ cannot be unstored, only rewritten.
 Back every claim with evidence, the tests, a live `/lease` or `/props` read, the real `package.json`, or pi's
 own source under `~/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent`, and where there is no
 evidence say so instead of asserting.
+
+A suite that fakes peers pins `SLICE_OF_PI_FLEET_KEY` before importing the extension, since a real
+`fleetKey` in the operator's own settings makes those mock claims look unattributable and the move or
+release the suite waits for never happens.
 
 Never stub the line under test. Two defects reached CI that way, a nested quote in a script a local simulation
 had replaced with a stub, and bump arithmetic only a real run exposed. Extract the script or call path verbatim

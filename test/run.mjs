@@ -17,6 +17,7 @@ const SUITES = process.argv.length > 2
       "leaseidle.test.mjs",
       "naming.test.mjs",
       "providers.test.mjs",
+      "transcript.test.mjs",
       "smoke.mjs",
     ];
 

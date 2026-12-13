@@ -48,13 +48,15 @@ import {
 } from "./scoring.ts";
 import {
   childBodyLines,
-  childWidgetLines,
   clip,
   durOf,
   endedTurn,
   lastToolName,
+  panelHeight,
   parseTranscript,
+  rosterWidth,
   scrollWindow,
+  tailText,
 } from "./transcript.ts";
 
 // pi does not export its Model type, and this is the object ctx.model hands us
@@ -121,8 +123,11 @@ function isEntryType(type: unknown, kind: string): boolean {
 
 // the subagent providers we know how to hand work to, native is always available
 const NATIVE_PROVIDER = PKG_ID;
+// the chord that opens our children view, the settings file may name another
+const CHILD_SHORTCUT = "alt+s";
 export const FOREIGN_PROVIDERS: Record<string, string> = { "pi-subagents": "pi-subagents", "billion-context": "billion-context" };
 
+// the monitor each known provider owns, alt+s opens it instead of ours when that provider is selected
 export const PROVIDER_MONITOR: Record<string, string> = { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet" };
 
 // pi-subagents shows work owned by another extension in its fleet view, one display record per job
@@ -278,6 +283,31 @@ export function orphanSidecars(names: string[], owned: (sid: string) => boolean)
   return out;
 }
 
+const SHORTCUT_MODS = new Set(["ctrl", "shift", "alt", "super"]);
+
+// pi-tui's own key names, pageUp and pageDown included, so a base key is never lowercased
+const SHORTCUT_BASES = new Set(
+  "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./!@#$%^&*()_{}|~:<>?"
+    .split("")
+    .concat([
+      "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+      "escape", "esc", "enter", "return", "tab", "space", "backspace", "delete",
+      "insert", "clear", "home", "end", "pageUp", "pageDown", "up", "down", "left", "right",
+    ]),
+);
+
+// pi never fires a chord it cannot name, so a setting that is not a key falls back rather than bind nothing
+// exported for the chord guard case in test/providers.test.mjs
+export function chordOf(value: unknown, fallback = CHILD_SHORTCUT): string {
+  if (typeof value !== "string") return fallback;
+  const parts = value.trim().split("+");
+  const base = parts.pop();
+  if (base === undefined || !SHORTCUT_BASES.has(base)) return fallback;
+  if (new Set(parts).size !== parts.length) return fallback;
+  for (const mod of parts) if (!SHORTCUT_MODS.has(mod)) return fallback;
+  return parts.length === 0 ? base : `${parts.join("+")}+${base}`;
+}
+
 export function loadConfig(): {
   portBase: number;
   portSpan: number;
@@ -286,6 +316,7 @@ export function loadConfig(): {
   leaseIdleMs: number;
   fleetKey: string;
   subagentProvider: string;
+  childShortcut: string;
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
 } {
@@ -314,6 +345,8 @@ export function loadConfig(): {
     fleetKey: String(envOf("FLEET_KEY") ?? cfg.fleetKey ?? ""),
     // which runner children go through, native is plain pi, a foreign name must be a discovered provider
     subagentProvider: String(envOf("SUBAGENT_PROVIDER") ?? cfg.subagentProvider ?? NATIVE_PROVIDER),
+    // the chord that opens the children view, an unnameable chord falls back to alt+s
+    childShortcut: chordOf(envOf("CHILD_SHORTCUT") ?? cfg.childShortcut),
     profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:
@@ -1314,24 +1347,11 @@ export default function (pi: ExtensionAPI) {
     if (c.waiting || c.running) parts.push(`queue: ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
     ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
-    // running children add their own lines below, a live progress row each, then the view hint, then the count
-    const running = [...childJobs.values()].filter((j) => j.status === "running");
-    const childLines = childWidgetLines(
-      running.map((j) => ({
-        label: `${j.provider}/${j.modelId}`,
-        elapsedMs: Date.now() - j.startedAt,
-        lastTool: lastToolName(readChildTranscript(j.id)),
-      })),
-    );
-    // the tick keeps elapsed and the latest tool live between events and stops with the last child
-    if (running.length && !childTickTimer) {
-      childTickTimer = setInterval(renderWidget, 1000);
-      childTickTimer.unref?.();
-    } else if (!running.length && childTickTimer) {
-      clearInterval(childTickTimer);
-      childTickTimer = undefined;
-    }
-    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 "), ...childLines]);
+    // the per-child rows live in the viewer now, so the bar keeps only the pointer and a live count
+    let live = 0;
+    for (const j of childJobs.values()) if (j.status === "running") live++;
+    const hint = live ? `subagents ${live} running \u00b7 view ${cfg.childShortcut}` : `view subagents: ${cfg.childShortcut}`;
+    if (typeof ctx.ui.setStatus === "function") ctx.ui.setStatus(PKG_ID, hint);
   }
 
   // a compact one-line description of a candidate for the prompt block, the long rankLine is for /rank
@@ -1989,8 +2009,6 @@ export default function (pi: ExtensionAPI) {
   const childJobs = new Map<string, ChildJob>();
   // the live process and last steering text per child, a steering message rides the child's rpc stdin
   const childProcs = new Map<string, { proc: ReturnType<typeof spawn>; steer?: string }>();
-  // the widget tick that keeps the child progress rows live, started with the first running child
-  let childTickTimer: ReturnType<typeof setInterval> | undefined;
   // a finished job is history, and a session that runs children all day cannot keep every one of them
   const CHILD_HISTORY = 8;
   // a chatty child streams for as long as it runs, so only the tail it ends on is kept
@@ -2103,6 +2121,20 @@ export default function (pi: ExtensionAPI) {
       }
     }, 8000);
     killTimer.unref?.();
+  }
+
+  // a child we spawned keeps its rpc channel, an adopted one never had one, so a rider is possible for half the roster
+  function sendChildLine(job: ChildJob, type: "steer" | "follow_up" | "abort", message?: string): boolean {
+    const stdin = childProcs.get(job.id)?.proc.stdin;
+    if (!stdin) return false;
+    const line = message === undefined ? { id: "ab1", type } : { id: type === "steer" ? "st1" : "fu1", type, message };
+    try {
+      stdin.write(`${JSON.stringify(line)}\n`);
+    } catch {
+      // the pipe is gone, the child has already ended
+      return false;
+    }
+    return true;
   }
 
   // killing is what a stuck child needs, SIGTERM gives it the chance to exit cleanly
@@ -2284,6 +2316,15 @@ export default function (pi: ExtensionAPI) {
     return kept.length > CHILD_OUT_KEEP ? kept.slice(-CHILD_OUT_KEEP) : kept;
   }
 
+  // a chosen provider owns its own monitor, alt+s opens theirs and our view stays for the native runner
+  function openProviderMonitor(): boolean {
+    const cmd = PROVIDER_MONITOR[providerName];
+    if (!cmd) return false;
+    const commands = typeof pi.getCommands === "function" ? pi.getCommands() : [];
+    if (!commands.some((c) => c.name === cmd)) return false;
+    pi.sendUserMessage(`/${cmd}`, { expandPromptTemplates: true });
+    return true;
+  }
 
   // pi-subagents lists work owned by another extension in its fleet view through a registry held on
   // a global Symbol, so importing their copy shares their state rather than duplicating it
@@ -2491,6 +2532,7 @@ export default function (pi: ExtensionAPI) {
         removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse();
+        renderWidget();
         reject(e);
       });
       child.on("close", (code) => {
@@ -2504,6 +2546,7 @@ export default function (pi: ExtensionAPI) {
         removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse(); // the work finished on our box, recently
+        renderWidget();
         resolveP({ text: finalText || job.out.trim() || (job.err.trim() ? `stderr:\n${job.err.trim()}` : "(no output)"), code });
       });
     });
@@ -2530,8 +2573,11 @@ export default function (pi: ExtensionAPI) {
       .custom(
         (tui, theme, keybindings, done) => {
           let selKey: string | undefined;
-          let scrollKey: string | undefined;
-          let scrollY = 0;
+          let viewTop = 0;
+          let follow = true;
+          let raw = false;
+          let draft: string | undefined;
+          let draftMode: "steer" | "follow_up" = "steer";
           let closed = false;
           let timer: ReturnType<typeof setInterval> | undefined;
           const stop = (): void => {
@@ -2545,12 +2591,11 @@ export default function (pi: ExtensionAPI) {
             if (childViewClose === close) childViewClose = undefined;
             done(undefined);
           };
-          // the transcript only moves when an entry finishes, so a slow poll keeps the view live
+          // a child writes as it works, so a slow poll keeps both panes live
           timer = setInterval(() => {
             try {
               tui.requestRender();
             } catch {
-              // the ui is gone, the view stops itself and there is nothing left to clean up
               closed = true;
               stop();
               if (childViewClose === close) childViewClose = undefined;
@@ -2559,80 +2604,195 @@ export default function (pi: ExtensionAPI) {
           timer.unref?.();
           childViewClose = close;
           const sortedJobs = (): ChildJob[] => [...childJobs.values()].sort((a, b) => a.startedAt - b.startedAt);
+          const selected = (): { jobs: ChildJob[]; index: number } => {
+            const jobs = sortedJobs();
+            let index = jobs.findIndex((j) => j.id === selKey);
+            if (index < 0) {
+              // a vanished job or no selection yet, so prefer a running child and fall back to the newest
+              const running = jobs.filter((j) => j.status === "running").pop();
+              index = running ? jobs.indexOf(running) : jobs.length - 1;
+              selKey = jobs[index]?.id;
+            }
+            return { jobs, index };
+          };
+          const cut = (s: string, w: number): string => (w <= 0 ? "" : s.length > w ? `${s.slice(0, Math.max(0, w - 1))}\u2026` : s);
+          const pad = (s: string, w: number): string => `${s}${" ".repeat(Math.max(0, w - visibleWidth(s)))}`;
+          const padLeft = (s: string, w: number): string => `${" ".repeat(Math.max(0, w - visibleWidth(s)))}${s}`;
+          const edge = (s: string): string => theme.fg("border", s);
+          const rowsOf = (): number => (typeof process.stdout.rows === "number" && process.stdout.rows > 0 ? process.stdout.rows : 24);
+          const okJob = (j: ChildJob): boolean => j.status === "running" || j.code === 0 || j.code === null;
+          const stateOf = (j: ChildJob): string => {
+            const dur = durOf(Math.max(0, (j.finishedAt ?? Date.now()) - j.startedAt));
+            if (j.status === "running") return `run ${dur}`;
+            if (j.code === null) return `ended ${dur}`;
+            return j.code === 0 ? `done ${dur}` : `exit ${j.code}`;
+          };
+          // the roster is cut before it is coloured, so the width math never counts escape codes
+          const rosterRow = (j: ChildJob, w: number, isSel: boolean): string => {
+            const glyph = j.status === "running" ? "\u2699" : okJob(j) ? "\u2713" : "\u2717";
+            const state = stateOf(j);
+            const label = cut(`${isSel ? "\u25b8" : " "} ${glyph} ${j.provider}/${j.modelId}`, w - state.length - 1);
+            return theme.fg(isSel ? "accent" : "muted", pad(`${label} ${state}`, w));
+          };
+          const bodyLines = (job: ChildJob): string[] => {
+            if (raw) {
+              const out = tailText(job.out, CHILD_OUT_KEEP);
+              if (out.trim()) return out.split("\n");
+              if (job.err.trim()) return job.err.split("\n");
+              return ["no stdout tail, the child writes its answer when it finishes"];
+            }
+            const text = readChildTranscript(job.id);
+            return childBodyLines(job.out, job.err, text === undefined ? undefined : tailText(text, CHILD_OUT_KEEP));
+          };
+          const sendDraft = (job: ChildJob): void => {
+            const mode = draftMode;
+            const text = (draft ?? "").trim();
+            draft = undefined;
+            if (!text) return;
+            if (!sendChildLine(job, mode, text)) {
+              safeNotify(ctx, `slice-of-pi: ${job.id} has no live channel, it was adopted or has ended`, "info");
+              return;
+            }
+            safeNotify(ctx, `slice-of-pi: ${mode} sent to ${job.id}`, "info");
+          };
+          const draftInput = (job: ChildJob, data: string): void => {
+            if (matchesKey(data, "escape")) {
+              draft = undefined;
+            } else if (matchesKey(data, "return")) {
+              sendDraft(job);
+            } else if (data === "\t") {
+              draftMode = draftMode === "steer" ? "follow_up" : "steer";
+            } else if (matchesKey(data, "backspace")) {
+              draft = (draft ?? "").slice(0, -1);
+            } else if (data.length === 1 && data >= " ") {
+              // a paste or an escape sequence arrives as more than one character and does not belong in a draft
+              draft = (draft ?? "") + data;
+            } else {
+              return;
+            }
+            tui.requestRender();
+          };
           return {
             render(width: number): string[] {
-              const jobs = sortedJobs();
+              const { jobs, index } = selected();
               if (jobs.length === 0) return ["no subagents left to show"];
-              let index = jobs.findIndex((j) => j.id === selKey);
-              if (index < 0) {
-                // the selected job is gone or none is selected, prefer a running job, else the newest
-                const running = jobs.filter((j) => j.status === "running").pop();
-                index = running ? jobs.indexOf(running) : jobs.length - 1;
-                selKey = jobs[index].id;
-              }
               const job = jobs[index];
-              if (job.id !== scrollKey) {
-                scrollY = 0;
-                scrollKey = job.id;
-              }
-              const elapsed = Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt);
-              const state = job.status === "running" ? `running ${durOf(elapsed)}` : `exit ${job.code ?? "?"} \u00b7 ${durOf(elapsed)}`;
-              const stateColor: "success" | "muted" | "error" =
-                job.status === "running" ? "success" : job.code === 0 ? "muted" : "error";
-              const fit = (s: string): string => (s.length > width - 2 ? s.slice(0, width - 3) + "\u2026" : s);
-              const head = `\u26d1 subagent ${index + 1}/${jobs.length} \u00b7 ${job.provider}/${job.modelId} \u00b7 class ${job.cls}`;
-              const maxHead = Math.max(8, width - 5 - state.length);
-              const headFit = head.length > maxHead ? head.slice(0, maxHead - 1) + "\u2026" : head;
-              const sep = theme.fg("borderMuted", "\u2500".repeat(Math.max(8, Math.min(width - 4, 72))));
-              const rows = typeof process.stdout.rows === "number" && process.stdout.rows > 0 ? process.stdout.rows : 24;
-              const all = childBodyLines(job.out, job.err, readChildTranscript(job.id));
-              const viewH = Math.max(4, rows - 6);
-              const win = scrollWindow(all, viewH, scrollY);
-              scrollY = win.scrollY;
-              const body = win.body;
-              const pos = win.pos;
-              return [
-                `${theme.fg("accent", headFit)} \u00b7 ${theme.fg(stateColor, state)}`,
-                `${theme.fg("muted", "task:")} ${fit(clip(job.task, 100))}`,
-                sep,
-                ...body.map((l) => fit(l)),
-                sep,
-                theme.fg("dim", `tab switch \u00b7 \u2191\u2193 scroll${pos} \u00b7 k kill \u00b7 alt+s or esc close`),
+              const inner = Math.max(30, width - 2);
+              const rw = rosterWidth(inner);
+              const bw = Math.max(12, inner - rw - 1);
+              const h = panelHeight(rowsOf());
+              const bodyH = Math.max(4, h - 6);
+              const left: string[] = [theme.fg("accent", pad(` children ${jobs.length}`, rw))];
+              for (let i = 0; i < jobs.length && left.length < bodyH; i++) left.push(rosterRow(jobs[i], rw, i === index));
+              const all = bodyLines(job);
+              const win = scrollWindow(all, Math.max(4, bodyH - 3), viewTop);
+              viewTop = win.scrollY;
+              const tool = lastToolName(readChildTranscript(job.id));
+              const head = `${theme.fg("accent", cut(`${job.provider}/${job.modelId}`, 40))} \u00b7 ${theme.fg(okJob(job) ? "success" : "error", stateOf(job))} \u00b7 runner ${cut(job.runner, 20)}`;
+              const right: string[] = [
+                pad(head, bw),
+                pad(`${theme.fg("muted", "task")} ${cut(clip(job.task, 200), bw - 5)}`, bw),
+                pad(
+                  `${tool ? `tool ${cut(tool, 20)} \u00b7 ` : ""}${raw ? "raw output" : "transcript"} \u00b7 ${follow ? "following end" : `+${viewTop} from end`}${win.pos}`,
+                  bw,
+                ),
+                ...win.body.map((l) => pad(cut(l, bw), bw)),
               ];
+              const position = `${index + 1}/${jobs.length}`;
+              const legend =
+                draft !== undefined
+                  ? ` ${theme.fg("accent", draftMode)} ${cut(draft ?? "", inner - draftMode.length - 24)} \u00b7 Tab steer or follow \u00b7 return send \u00b7 esc cancel`
+                  : ` up/down child \u00b7 K/J or PgUp/PgDn scroll \u00b7 Home top \u00b7 End follow \u00b7 Enter raw \u00b7 s steer \u00b7 i abort \u00b7 k kill \u00b7 q close \u00b7 ${position}`;
+              let note = "\u00b7 ended";
+              if (draft !== undefined) note = "\u00b7 writing";
+              else if (job.status === "running") note = "\u00b7 live";
+              const title = ` ${theme.bold("Children inspector")} ${theme.fg("dim", note)}`;
+              const head2 = `${title}${padLeft(theme.fg("dim", stateOf(job)), inner - visibleWidth(title))}`;
+              const out: string[] = [edge(`\u256d${"\u2500".repeat(inner)}\u256e`)];
+              out.push(`${edge("\u2502")}${pad(head2, inner)}${edge("\u2502")}`);
+              out.push(edge(`\u251c${"\u2500".repeat(rw)}\u252c${"\u2500".repeat(bw)}\u2524`));
+              for (let i = 0; i < bodyH; i++) out.push(`${edge("\u2502")}${pad(left[i] ?? "", rw)}${edge("\u2502")}${pad(right[i] ?? "", bw)}${edge("\u2502")}`);
+              out.push(edge(`\u251c${"\u2500".repeat(rw)}\u2534${"\u2500".repeat(bw)}\u2524`));
+              out.push(`${edge("\u2502")}${pad(theme.fg("dim", legend), inner)}${edge("\u2502")}`);
+              out.push(edge(`\u2570${"\u2500".repeat(inner)}\u256f`));
+              return out;
             },
             handleInput(data: string): void {
-              if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, "alt+s")) {
+              const { jobs, index } = selected();
+              if (draft !== undefined) {
+                if (jobs.length === 0) {
+                  draft = undefined;
+                  return;
+                }
+                draftInput(jobs[index], data);
+                return;
+              }
+              if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, "alt+s") || data === "q") {
                 close();
                 return;
               }
-              if (data === "k") {
-                const jobs = sortedJobs();
-                let i = jobs.findIndex((j) => j.id === selKey);
-                if (i < 0) i = jobs.length - 1;
-                const job = jobs[i];
-                if (!job) return;
-                if (killChildJob(job)) {
-                  if (ctxRef) safeNotify(ctxRef, `slice-of-pi: SIGTERM sent to child #${i + 1} ${job.id}`, "info");
-                  tui.requestRender();
-                }
-                return;
-              }
-              // tab cycles the selected child, up and down scroll its transcript
-              if (data === "\t") {
-                const jobs = sortedJobs();
-                if (jobs.length === 0) return;
-                let i = jobs.findIndex((j) => j.id === selKey);
-                if (i < 0) i = jobs.length - 1;
-                selKey = jobs[(i + 1) % jobs.length].id;
+              if (jobs.length === 0) return;
+              const job = jobs[index];
+              const up = keybindings.matches(data, "tui.select.up");
+              const down = keybindings.matches(data, "tui.select.down");
+              if (up || down) {
+                selKey = jobs[Math.min(jobs.length - 1, Math.max(0, index + (up ? -1 : 1)))].id;
+                viewTop = 0;
+                follow = true;
                 tui.requestRender();
                 return;
               }
-              const up = keybindings.matches(data, "tui.select.up");
-              const down = keybindings.matches(data, "tui.select.down");
-              if (!up && !down) return;
-              const step = 3;
-              scrollY = up ? scrollY + step : Math.max(0, scrollY - step);
-              tui.requestRender();
+              // upper case K and J scroll so lower case k stays the kill lever
+              if (data === "K" || data === "J") {
+                viewTop = data === "K" ? viewTop + 1 : Math.max(0, viewTop - 1);
+                follow = viewTop === 0;
+                tui.requestRender();
+                return;
+              }
+              if (matchesKey(data, "pageUp") || matchesKey(data, "pageDown")) {
+                const step = Math.max(4, panelHeight(rowsOf()) - 6);
+                viewTop = matchesKey(data, "pageUp") ? viewTop + step : Math.max(0, viewTop - step);
+                follow = viewTop === 0;
+                tui.requestRender();
+                return;
+              }
+              if (matchesKey(data, "home")) {
+                viewTop = bodyLines(job).length;
+                follow = false;
+                tui.requestRender();
+                return;
+              }
+              if (matchesKey(data, "end")) {
+                viewTop = 0;
+                follow = true;
+                tui.requestRender();
+                return;
+              }
+              if (matchesKey(data, "return")) {
+                raw = !raw;
+                tui.requestRender();
+                return;
+              }
+              if (data === "s") {
+                draft = "";
+                draftMode = "steer";
+                tui.requestRender();
+                return;
+              }
+              if (data === "i") {
+                if (!sendChildLine(job, "abort")) {
+                  safeNotify(ctx, `slice-of-pi: ${job.id} has no live channel, it was adopted or has ended`, "info");
+                  return;
+                }
+                safeNotify(ctx, `slice-of-pi: abort sent to ${job.id}`, "info");
+                tui.requestRender();
+                return;
+              }
+              if (data !== "k") return;
+              if (killChildJob(job)) {
+                safeNotify(ctx, `slice-of-pi: SIGTERM sent to child #${index + 1} ${job.id}`, "info");
+                tui.requestRender();
+              }
             },
             invalidate(): void {},
             dispose(): void {
@@ -2644,7 +2804,7 @@ export default function (pi: ExtensionAPI) {
             },
           };
         },
-        { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "center", margin: 0 } },
+        { overlay: true, overlayOptions: { width: "95%", minWidth: 60, maxHeight: "85%", anchor: "center", margin: 1 } },
       )
       .catch(() => {});
   }
@@ -3719,17 +3879,16 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
   });
 
   // the view is a key away and shares one toggle with /lease children
-  // alt+s only, ctrl+shift+s is eaten by most terminals before pi sees it
+  // alt+s is the default since ctrl+shift+s is eaten by most terminals before pi sees it, and the file or env may name another
   // the guard keeps a pi that predates the shortcut API loading the rest of the extension
   if (typeof pi.registerShortcut === "function") {
-    for (const key of ["alt+s"] as const) {
-      pi.registerShortcut(key, {
-        description: "Toggle the subagent transcript view",
-        handler: (ctx) => {
-          toggleChildView(ctx);
-        },
-      });
-    }
+    pi.registerShortcut(cfg.childShortcut as Parameters<typeof pi.registerShortcut>[0], {
+      description: "Open the selected provider's subagent monitor, ours when native is selected",
+      handler: (ctx) => {
+        if (openProviderMonitor()) return;
+        toggleChildView(ctx);
+      },
+    });
   }
 
   // one place that reports every flag and the claim, so there is no per-flag status command to remember
@@ -4093,8 +4252,6 @@ ${r.text}`,
     agentActive = false;
     leaseExpired = false;
     childKeys.clear();
-    if (childTickTimer) clearInterval(childTickTimer);
-    childTickTimer = undefined;
     // peers poll /lease over keep-alive connections, so close alone waits for those sockets to idle out and holds the port
     // dropping them makes this session's claim disappear at once and frees the port for the next session here
     // children are not killed, since SIGKILL mid-request corrupts KV cache state on a shared box

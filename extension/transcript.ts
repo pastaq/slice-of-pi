@@ -113,19 +113,6 @@ export function lastToolName(transcript: string | undefined): string | undefined
   return name;
 }
 
-// the widget lines a running child adds below the fleet line, one progress row each, then the hint, then the count
-export function childWidgetLines(children: { label: string; elapsedMs: number; lastTool?: string }[]): string[] {
-  if (children.length === 0) return [];
-  const lines = children.map((c) => {
-    const bits = [c.label, durOf(c.elapsedMs)];
-    if (c.lastTool) bits.push(c.lastTool);
-    return `\u2699 ${bits.join(" \u00b7 ")}`;
-  });
-  lines.push("View subagent output with Alt+S");
-  lines.push(`${children.length} subagent(s)`);
-  return lines;
-}
-
 // a child's turn is over when its last message is an assistant answer with a stop reason and no call left open,
 // a live child ends its last entry on a tool call or a tool result, so this distinguishes done from still working
 export function endedTurn(entries: TranscriptEntry[]): { text: string; endedAt?: number } | undefined {
@@ -151,6 +138,24 @@ export function childBodyLines(out: string, err: string, transcript: string | un
   if (out.trim()) return out.split("\n");
   if (err.trim()) return err.split("\n");
   return ["no output yet, the child writes its answer when it finishes"];
+}
+
+// the children view clamps its height and roster width to the terminal, so a small window still reads
+// the panel is a box, so it stays inside the 85% pi gives an overlay and keeps enough rows to read
+export function panelHeight(rows: number): number {
+  return Math.max(14, Math.min(40, Math.floor(rows * 0.85)));
+}
+
+export function rosterWidth(cols: number): number {
+  return Math.max(24, Math.min(40, Math.floor(cols * 0.3)));
+}
+
+// a running child streams far more than the pane can hold, so only the byte tail is read and a partial first line is dropped
+export function tailText(raw: string, bytes: number): string {
+  if (raw.length <= bytes) return raw;
+  const tail = raw.slice(raw.length - bytes);
+  const nl = tail.indexOf("\n");
+  return nl < 0 ? tail : tail.slice(nl + 1);
 }
 
 export function scrollWindow(lines: string[], viewH: number, scrollY: number): { body: string[]; pos: string; scrollY: number } {

@@ -193,6 +193,24 @@ interface ProfileOverride {
 }
 
 // exported for the config guard case in test/leaseidle.test.mjs
+// a sidecar row is named <timestamp>_<session id>.jsonl, and the timestamp holds no underscore
+export function sidOfSidecar(name: string): string | undefined {
+  const under = name.indexOf("_");
+  if (under < 0 || !name.endsWith(".jsonl")) return undefined;
+  const sid = name.slice(under + 1, name.length - ".jsonl".length);
+  return sid === "" ? undefined : sid;
+}
+
+// a sidecar is ownerless once its manifest is gone, since adoption deletes the manifest of any pid that died
+export function orphanSidecars(names: string[], owned: (sid: string) => boolean): string[] {
+  const out: string[] = [];
+  for (const name of names) {
+    const sid = sidOfSidecar(name);
+    if (sid !== undefined && !owned(sid)) out.push(name);
+  }
+  return out;
+}
+
 export function loadConfig(): {
   portBase: number;
   portSpan: number;
@@ -1998,6 +2016,26 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // pi ends an rpc session when its stdin closes, so EOF asks for an orderly exit and a slow dispose still gets one signal
+  function closeChildProc(proc: ReturnType<typeof spawn>, signal = true): void {
+    const stdin = proc.stdin;
+    if (stdin) {
+      // a pipe whose reader is gone answers with EPIPE, which is the exit we asked for
+      stdin.on("error", () => {});
+      stdin.end();
+    }
+    if (!signal || !proc.pid) return;
+    const pid = proc.pid;
+    const killTimer = setTimeout(() => {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // already gone
+      }
+    }, 8000);
+    killTimer.unref?.();
+  }
+
   // killing is what a stuck child needs, SIGTERM gives it the chance to exit cleanly
   function killChildJob(job: ChildJob): boolean {
     if (job.status !== "running" || !job.pid) return false;
@@ -2107,6 +2145,24 @@ export default function (pi: ExtensionAPI) {
       childJobs.delete(j.id);
       removeChildSession(j.id);
       removeChildManifest(j.id);
+    }
+  }
+
+  // adoption drops the manifest of a dead pid, so what is left without one belongs to no session and nothing will read it
+  function pruneOrphanSessions(): void {
+    const dir = childSessionDir();
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of orphanSidecars(names, (sid) => existsSync(childManifestPath(sid)))) {
+      try {
+        unlinkSync(join(dir, name));
+      } catch {
+        // another session took it first
+      }
     }
   }
 
@@ -2243,21 +2299,8 @@ export default function (pi: ExtensionAPI) {
               break;
             }
           }
-          // closing stdin requests an orderly shutdown, a slow dispose gets one signal
-          try {
-            child.stdin?.end();
-          } catch {
-            // already closed
-          }
-          const killTimer = setTimeout(() => {
-            if (!child.pid) return;
-            try {
-              process.kill(child.pid, "SIGTERM");
-            } catch {
-              // already gone
-            }
-          }, 8000);
-          killTimer.unref?.();
+          // the answer is read and nobody steers a finished child, so EOF takes the process and its announce port with it
+          closeChildProc(child);
         }
       };
       child.stdout?.on("data", (d) => {
@@ -3794,6 +3837,8 @@ ${r.text}`,
     ctxRef = ctx;
     // children outlive a reload, adopt the ones whose manifest names this session
     rediscoverChildren((msg, kind) => safeNotify(ctx, msg, kind));
+    // sidecars of sessions that never came back are left behind by their owners, this session is the one that clears them
+    pruneOrphanSessions();
     try {
       for (const e of ctx.sessionManager.getEntries() as any[]) {
         if (e?.type === "custom" && isEntryType(e?.customType, "lease")) {
@@ -3866,7 +3911,7 @@ ${r.text}`,
     }
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = undefined;
     leasingEnabled = false;
@@ -3881,6 +3926,10 @@ ${r.text}`,
     // peers poll /lease over keep-alive connections, so close alone waits for those sockets to idle out and holds the port
     // dropping them makes this session's claim disappear at once and frees the port for the next session here
     // children are not killed, since SIGKILL mid-request corrupts KV cache state on a shared box
+    // a quit leaves nobody to read a result, so each child is asked to exit through its stdin, and reload, new or resume keep them running
+    if (event.reason === "quit") {
+      for (const entry of childProcs.values()) closeChildProc(entry.proc);
+    }
     const srv = server;
     server = undefined;
     if (srv) {

@@ -27,6 +27,7 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/lease set_lease <provider/model>` | claim that model and move onto it, naming the session pushed off by tag |
 | `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
+| `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
 | `/lease children` | the transcript view of this session's subagents, alt+s toggles it, up and down switch jobs, k kills the selected child, `children kill <#>` kills by the number the view shows |
@@ -35,7 +36,8 @@ disappears at the next poll, and an unreachable peer claims nothing.
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
 
 The tools the model sees are `fleet_subagent` for one step, `fleet_batch` for 1 to 8 independent tasks
-in one call, `fleet_status` for what is free right now, and `fleet_results` for the children in flight.
+in one call, `fleet_steer` to correct a running child, `fleet_status` for what is free right now, and
+`fleet_results` for the children in flight.
 
 ## Behaviour worth knowing
 
@@ -112,8 +114,8 @@ long reply out of recall. Refusing free local work to buy GPU time is backwards.
 ```
 
 `fleetProfiles` pins per-box quality and throughput when the live read is not enough. Env overrides
-are `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS` and
-`SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+are `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS`,
+`SLICE_OF_PI_SUBAGENT_PROVIDER` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
 
 `GET /lease` is unauthenticated on the tailnet and publishes session id, version, pid, hostname, model and
 claim. It is how claims resolve across different `models.json` views.

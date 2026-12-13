@@ -9,7 +9,7 @@
 
 import { spawn, execFile } from "node:child_process";
 import { hostname, homedir, tmpdir } from "node:os";
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -109,6 +109,25 @@ function isEntryType(type: unknown, kind: string): boolean {
   return type === entryType(kind);
 }
 
+// the subagent providers we know how to hand work to, native is always available
+const NATIVE_PROVIDER = PKG_ID;
+export const FOREIGN_PROVIDERS: Record<string, string> = { "pi-subagents": "pi-subagents", "billion-context": "billion-context" };
+
+// a package counts as a provider when it declares a pi extension entry that is really on disk
+export function providerEntries(modulesDir: string, known: string[] = Object.keys(FOREIGN_PROVIDERS)): Array<{ name: string; entry: string }> {
+  const found: Array<{ name: string; entry: string }> = [];
+  for (const name of known) {
+    try {
+      const pkg = JSON.parse(readFileSync(`${modulesDir}/${name}/package.json`, "utf8")) as { pi?: { extensions?: string[] } };
+      const rel = pkg?.pi?.extensions?.[0];
+      if (rel && existsSync(join(modulesDir, name, rel))) found.push({ name, entry: join(modulesDir, name, rel) });
+    } catch {
+      // a package that is not installed or unreadable simply is not a provider
+    }
+  }
+  return found;
+}
+
 // installed version, read from the package root one level up, so only package.json can drift
 const PKG_VERSION: string = (() => {
   for (const rel of ["../package.json", "./package.json"]) {
@@ -181,6 +200,7 @@ export function loadConfig(): {
   queueParallel: number;
   leaseIdleMs: number;
   fleetKey: string;
+  subagentProvider: string;
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
 } {
@@ -207,6 +227,8 @@ export function loadConfig(): {
       : idleDefault,
     // shared secret that makes a claim provable, empty means claims are unsigned
     fleetKey: String(envOf("FLEET_KEY") ?? cfg.fleetKey ?? ""),
+    // which runner children go through, native is plain pi, a foreign name must be a discovered provider
+    subagentProvider: String(envOf("SUBAGENT_PROVIDER") ?? cfg.subagentProvider ?? NATIVE_PROVIDER),
     profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:
@@ -300,6 +322,10 @@ export default function (pi: ExtensionAPI) {
   type SubagentMode = (typeof SUBAGENT_MODES)[number];
   let subagentMode: SubagentMode = "remote"; // an entry from before the tri-state starts off, see session_start
   let legacySubagents = false;
+  // foreign subagent plugins found at start, native is always in the list
+  const foreignProviders = providerEntries(`${join(homedir(), ".pi/agent/npm/node_modules")}`);
+  const providerList = [NATIVE_PROVIDER, ...foreignProviders.map((p) => p.name)];
+  let providerName = providerList.includes(cfg.subagentProvider) ? cfg.subagentProvider : NATIVE_PROVIDER;
   let heldKey: string | undefined; // key we claim while leasingEnabled
   let heldProvider: string | undefined; // provider name we claim through, for fingerprint publishing
   let heldModelId: string | undefined; // model id of the claim, so the key survives a registry refresh
@@ -1808,6 +1834,16 @@ export default function (pi: ExtensionAPI) {
     },
   };
 
+  const steerSchema = {
+    type: "object",
+    required: ["job", "message"],
+    additionalProperties: false,
+    properties: {
+      job: { type: "string", description: "Job id printed by fleet_subagent or fleet_batch, the exact string after · job" },
+      message: { type: "string", description: "Words for the running child, they enter after its current turn" },
+    },
+  };
+
   // does a human or model name point at the box this session stands on, names fold through every spelling
   function pinNamesOwnBox(pin: string): boolean {
     const own = ownModelKey();
@@ -1861,8 +1897,11 @@ export default function (pi: ExtensionAPI) {
     detached: boolean;
     pid?: number;
     rediscovered?: boolean;
+    runner: string;
   };
   const childJobs = new Map<string, ChildJob>();
+  // the live process and last steering text per child, a steering message rides the child's rpc stdin
+  const childProcs = new Map<string, { proc: ReturnType<typeof spawn>; steer?: string }>();
   // the widget tick that keeps the child progress rows live, started with the first running child
   let childTickTimer: ReturnType<typeof setInterval> | undefined;
   // a finished job is history, and a session that runs children all day cannot keep every one of them
@@ -1928,6 +1967,7 @@ export default function (pi: ExtensionAPI) {
           task: job.task,
           cwd: job.cwd,
           cls: job.cls,
+          runner: job.runner,
         }),
       );
     } catch {
@@ -2015,6 +2055,7 @@ export default function (pi: ExtensionAPI) {
         detached: true,
         pid: m.pid,
         rediscovered: true,
+        runner: typeof m.runner === "string" ? m.runner : NATIVE_PROVIDER,
       };
       childJobs.set(sid, job);
       // a peer must see through childSids that this child is ours, and dispatch must not stack a second child on its box
@@ -2103,6 +2144,7 @@ export default function (pi: ExtensionAPI) {
       code: null,
       status: "running",
       detached: false,
+      runner: providerName,
     };
     childJobs.set(job.id, job);
     const done = new Promise<{ text: string; code: number | null }>((resolveP, reject) => {
@@ -2114,19 +2156,119 @@ export default function (pi: ExtensionAPI) {
       } catch {
         // scratch space is unavailable, the child runs as before and the view falls back to its stdout tail
       }
-      const child = spawn(bin, ["-p", "--no-extensions", ...sessionArgs, "--model", `${model.provider}/${model.id}`, "--", task], {
+      // rpc mode keeps the channel open after the first prompt, so a running child can be steered
+      const flags = ["--mode", "rpc", "--no-extensions", ...sessionArgs, "--model", `${model.provider}/${model.id}`];
+      const provider = foreignProviders.find((p) => p.name === providerName);
+      if (provider) {
+        // the chosen runner rides in the child, its plugin answers there while we still pick box and model
+        flags.splice(flags.indexOf("--no-extensions"), 1);
+        flags.push("--extension", provider.entry);
+      }
+      const child = spawn(bin, flags, {
         cwd,
         // a child that announces itself carries our lineage, so peers attribute it to this session
-        env: process.env,
-        // pi -p waits for stdin EOF when stdin is a pipe, an unclosed stdin pipe would hang the child forever
-        stdio: ["ignore", "pipe", "pipe"],
+        env: provider?.name === "billion-context" ? { ...process.env, PI_ACP_DELEGATE_FORCE_ENABLE: "true" } : process.env,
+        // rpc commands ride stdin and an open channel closes the child on EOF, so stdin ends when the run settles
+        stdio: ["pipe", "pipe", "pipe"],
       });
       job.pid = child.pid;
+      childProcs.set(childSid, { proc: child });
+      try {
+        child.stdin?.write(`${JSON.stringify({ id: "p1", type: "prompt", message: task })}\n`);
+      } catch {
+        // stdin is gone, the process error handler reports it
+      }
       // the manifest is how a reloaded session finds this child still running
       writeChildManifest(childSid, job);
       let lastPush = 0;
+      let lineBuf = "";
+      let finalText = "";
+      type RpcRecord = {
+        type?: string;
+        id?: string;
+        command?: string;
+        success?: boolean;
+        error?: string;
+        data?: { messages?: Array<{ role?: string; content?: unknown }> };
+        assistantMessageEvent?: { type?: string; delta?: string };
+      };
+      // rpc stdout is JSONL, a text delta builds the tail the views show, agent_settled ends the run
+      const handleRpcLine = (s: string): void => {
+        if (!s.trim()) return;
+        let rec: RpcRecord;
+        try {
+          rec = JSON.parse(s) as RpcRecord;
+        } catch {
+          // a stub pi or a bare print stays plain text
+          job.out = keepTail(job.out, `${s}\n`);
+          return;
+        }
+        if (rec.type === "message_update" && rec.assistantMessageEvent?.type === "text_delta") {
+          job.out = keepTail(job.out, String(rec.assistantMessageEvent.delta ?? ""));
+          return;
+        }
+        if (rec.type === "agent_settled") {
+          try {
+            child.stdin?.write(`${JSON.stringify({ id: "gm1", type: "get_messages" })}\n`);
+          } catch {
+            // the channel is gone, close resolves with the streamed tail
+          }
+          return;
+        }
+        if (rec.type !== "response") return;
+        if (rec.success === false) {
+          job.err = keepTail(job.err, `${String(rec.error ?? "rpc error")}\n`);
+          if (rec.command === "steer") {
+            // an idle child rejects a steer, the same words enter as a follow-up instead
+            const entry = childProcs.get(childSid);
+            try {
+              if (entry?.steer) {
+                child.stdin?.write(`${JSON.stringify({ id: "fu1", type: "follow_up", message: entry.steer })}\n`);
+              }
+            } catch {
+              // the channel is gone, the run already ended
+            }
+          }
+          return;
+        }
+        if (rec.command === "get_messages" && rec.id === "gm1") {
+          const msgs = rec.data?.messages ?? [];
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i];
+            if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+            const parts = (m.content as Array<{ type?: string; text?: string }>).filter((p) => p?.type === "text");
+            const text = parts.map((p) => String(p.text ?? "")).join("\n").trim();
+            if (text) {
+              finalText = text;
+              break;
+            }
+          }
+          // closing stdin requests an orderly shutdown, a slow dispose gets one signal
+          try {
+            child.stdin?.end();
+          } catch {
+            // already closed
+          }
+          const killTimer = setTimeout(() => {
+            if (!child.pid) return;
+            try {
+              process.kill(child.pid, "SIGTERM");
+            } catch {
+              // already gone
+            }
+          }, 8000);
+          killTimer.unref?.();
+        }
+      };
       child.stdout?.on("data", (d) => {
-        job.out = keepTail(job.out, String(d));
+        lineBuf += String(d);
+        let nl = lineBuf.indexOf("\n");
+        while (nl >= 0) {
+          handleRpcLine(lineBuf.slice(0, nl));
+          lineBuf = lineBuf.slice(nl + 1);
+          nl = lineBuf.indexOf("\n");
+        }
+        if (lineBuf.length > 65_536) lineBuf = "";
         const now = Date.now();
         if (onUpdate && now - lastPush > 2000) {
           lastPush = now;
@@ -2154,6 +2296,7 @@ export default function (pi: ExtensionAPI) {
         job.finishedAt = Date.now();
         pruneChildJobs();
         childKeys.delete(childSid);
+        childProcs.delete(childSid);
         removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse();
@@ -2165,10 +2308,11 @@ export default function (pi: ExtensionAPI) {
         job.finishedAt = Date.now();
         pruneChildJobs();
         childKeys.delete(childSid);
+        childProcs.delete(childSid);
         removeChildManifest(childSid);
         reservedKeys.delete(key);
         if (onHeld) noteLeaseUse(); // the work finished on our box, recently
-        resolveP({ text: job.out.trim() || (job.err.trim() ? `stderr:\n${job.err.trim()}` : "(no output)"), code });
+        resolveP({ text: finalText || job.out.trim() || (job.err.trim() ? `stderr:\n${job.err.trim()}` : "(no output)"), code });
       });
     });
     return { job, done };
@@ -2325,7 +2469,7 @@ export default function (pi: ExtensionAPI) {
   function deliverChild(job: ChildJob, r: { text: string; code: number | null }): void {
     pi.sendMessage({
       customType: "fleet-child-result",
-      content: `[child ${job.provider}/${job.modelId} \u00b7 task class ${job.cls} \u00b7 exit ${r.code ?? "ended"} \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]\n\n${r.text.slice(0, 20000)}`,
+      content: `[child ${job.provider}/${job.modelId} \u00b7 task class ${job.cls} \u00b7 runner ${job.runner} \u00b7 exit ${r.code ?? "ended"} \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]\n\n${r.text.slice(0, 20000)}`,
       display: true,
     });
     renderWidget();
@@ -2374,10 +2518,10 @@ export default function (pi: ExtensionAPI) {
     lines.push(live.length ? `running (${live.length}):` : "running: none");
     for (const j of live)
       lines.push(
-        `  ${j.provider}/${j.modelId} \u00b7 class ${j.cls} \u00b7 ${Math.round((Date.now() - j.startedAt) / 1000)}s \u00b7 ${j.detached ? "detached" : "awaited"} \u00b7 ${j.out.trim() ? "output so far" : "no output yet"}`,
+        `  ${j.provider}/${j.modelId} \u00b7 class ${j.cls} \u00b7 runner ${j.runner} \u00b7 ${Math.round((Date.now() - j.startedAt) / 1000)}s \u00b7 ${j.detached ? "detached" : "awaited"} \u00b7 ${j.out.trim() ? "output so far" : "no output yet"}`,
       );
     lines.push(doneJobs.length ? `finished:` : "finished: none");
-    for (const j of doneJobs) lines.push(`  ${j.provider}/${j.modelId} \u00b7 exit ${j.code ?? "ended"} \u00b7 ${j.task.slice(0, 60)}`);
+    for (const j of doneJobs) lines.push(`  ${j.provider}/${j.modelId} \u00b7 runner ${j.runner} \u00b7 exit ${j.code ?? "ended"} \u00b7 ${j.task.slice(0, 60)}`);
     return lines;
   }
 
@@ -2558,7 +2702,7 @@ export default function (pi: ExtensionAPI) {
         return lines;
       });
     },
-    async execute(toolCallId, params, _signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       const task = String(params.task ?? "");
       const pin = params.model ? String(params.model) : undefined;
@@ -2570,7 +2714,8 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      const { model, ranked, chosen } = pickIdleSlot(pin, cls);
+      let sel = pickIdleSlot(pin, cls);
+      const { model, ranked, chosen } = sel;
       if (!model) {
         const head = pin
           ? `no idle/unclaimed candidate matches "${pin}" for task class "${cls}"`
@@ -2648,6 +2793,39 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // a child runs until it ends, this is how the human corrects one while it works
+  pi.registerTool({
+    name: "fleet_steer",
+    label: "Steer a child",
+    description: [
+      "Send words to a fleet child that is still running, they enter after its current turn, the way steering works in a live session.",
+      "Use it when a child is going the wrong way, to add a constraint that was forgotten, or to tell it to wrap up early.",
+      "Needs the job id from a detached dispatch, a waiting call ends with its child already finished.",
+      "If the child settles before the words land they enter as a follow-up rather than being lost.",
+    ].join(" "),
+    promptSnippet: "correct a running fleet child mid-run via fleet_steer",
+    promptGuidelines: ["Steer a running child with fleet_steer and its job id instead of waiting for a wrong answer to finish."],
+    parameters: steerSchema,
+    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+      const job = childJobs.get(String(params.job));
+      const message = String(params.message ?? "").trim();
+      if (!job || !message) {
+        return { isError: true, content: [{ type: "text", text: `no child for job ${String(params.job)}, fleet_results prints live jobs` }], details: undefined };
+      }
+      const entry = childProcs.get(job.id);
+      if (job.status !== "running" || !entry) {
+        return { isError: true, content: [{ type: "text", text: `job ${job.id} is not running any more` }], details: undefined };
+      }
+      entry.steer = message;
+      try {
+        entry.proc.stdin?.write(`${JSON.stringify({ id: "st1", type: "steer", message })}\n`);
+      } catch {
+        return { isError: true, content: [{ type: "text", text: `job ${job.id} lost its input channel, the child is ending` }], details: undefined };
+      }
+      return { content: [{ type: "text", text: `job ${job.id} steered, the words enter after the child's current turn` }], details: undefined };
+    },
+  });
+
   // one call fans a set of independent steps out across several boxes at once
   // this is the point of the plugin, work that costs twenty local tool calls costs one call here
   pi.registerTool({
@@ -2709,7 +2887,7 @@ export default function (pi: ExtensionAPI) {
         return lines;
       });
     },
-    async execute(toolCallId, params, _signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       ctxRef = ctx;
       if (subagentMode === "off") {
         return {
@@ -2844,6 +3022,7 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry(entryType("lease"), {
       enabled: leasingEnabled,
       subagents: subagentMode,
+      subagentProvider: providerName,
       autoRelease,
       leaseIdleMin: Math.round(leaseIdleMs / 60_000),
     });
@@ -3055,11 +3234,46 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
     return !current;
   }
 
+  // our tools are the front door while delegation is on, a foreign subagent front door is hidden
+  function isForeignFrontDoor(n: string): boolean {
+    return n === "subagent" || n.startsWith("subagent_");
+  }
+
+  function applyToolLoadout(): void {
+    try {
+      const active = pi.getActiveTools();
+      // off means the human wants another plugin's tool to answer, hand back anything we hid
+      if (subagentMode === "off") {
+        const hidden = pi.getAllTools().map((t) => t.name).filter((n) => isForeignFrontDoor(n) && !active.includes(n));
+        if (hidden.length) pi.setActiveTools([...active, ...hidden]);
+        return;
+      }
+      const kept = active.filter((n) => !isForeignFrontDoor(n));
+      if (kept.length !== active.length) pi.setActiveTools(kept);
+    } catch {
+      // the loadout stays as pi set it
+    }
+  }
+
   function setSubagentModeFor(ctx: ExtensionCommandContext, mode: SubagentMode): void {
     subagentMode = mode;
     legacySubagents = false;
+    applyToolLoadout();
     persistFlags();
     ctx.ui.notify(`slice-of-pi: ${subagentText()} — ${subagentWhy()}`, "info");
+    renderWidget();
+  }
+
+  // the provider row, which runner children go through, bare cycles the discovered list
+  function setProviderFor(ctx: ExtensionCommandContext, name: string): void {
+    const want = name.trim().toLowerCase();
+    if (want && !providerList.includes(want)) {
+      ctx.ui.notify(`slice-of-pi: no provider named "${want}". available: ${providerList.join(", ")}`, "error");
+      return;
+    }
+    providerName = want ? want : providerList[(providerList.indexOf(providerName) + 1) % providerList.length];
+    persistFlags();
+    ctx.ui.notify(`slice-of-pi: subagent provider ${providerName === NATIVE_PROVIDER ? "slice-of-pi, children run as plain focused tasks" : providerName}`, "info");
     renderWidget();
   }
 
@@ -3075,7 +3289,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
   // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
   pi.registerCommand("lease", {
     description:
-      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · children [kill <#>] · status",
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · subagent_provider [name] · children [kill <#>] · status",
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const raw = args.trim();
@@ -3105,6 +3319,14 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         if (which === "subagents") {
           // the row in words, remote, local or off, and there is no ownslot alias to remember
           setSubagentModeFor(ctx, subagentModeFrom(lower, subagentMode));
+          return;
+        }
+        if (which === "subagent_provider" || which === "subagentprovider") {
+          if (!tail) {
+            ctx.ui.notify(`slice-of-pi: subagent provider is ${providerName}. available: ${providerList.join(", ")}`, "info");
+            return;
+          }
+          setProviderFor(ctx, tail);
           return;
         }
         if (which === "autolease") {
@@ -3209,6 +3431,12 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
             currentValue: subagentMode,
             values: ["remote", "local", "off"],
           },
+          {
+            id: "subagent_provider",
+            label: "Subagent provider · which runner children go through",
+            currentValue: providerName,
+            values: providerList,
+          },
           { id: "autolease", label: "Auto-release lease · idle box goes back", currentValue: autoRelease ? "on" : "off", values: ["on", "off"] },
           {
             id: "idle",
@@ -3229,7 +3457,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         );
         const settingsList = new SettingsList(
           items,
-          4,
+          Math.min(items.length, 10),
           getSettingsListTheme(),
           async (id: string, newValue: string) => {
             if (id === "lease") {
@@ -3245,6 +3473,8 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
               }
             } else if (id === "subagents") {
               setSubagentModeFor(ctx, newValue as SubagentMode);
+            } else if (id === "subagent_provider") {
+              setProviderFor(ctx, newValue);
             } else if (id === "autolease") {
               setAutoReleaseFor(ctx, newValue === "on");
             } else if (id === "idle") {
@@ -3571,6 +3801,8 @@ ${r.text}`,
           const stored = e?.data?.subagents;
           subagentMode = stored === "remote" || stored === "local" || stored === "off" ? stored : "off";
           if (stored === undefined && typeof e?.data?.ownSlot === "boolean") legacySubagents = true;
+          const storedProvider = e?.data?.subagentProvider;
+          if (typeof storedProvider === "string" && providerList.includes(storedProvider)) providerName = storedProvider;
           // sessions written before auto-release existed default to on
           autoRelease = e?.data?.autoRelease !== false;
           // an env override is tuning or test intent and outranks the persisted choice
@@ -3595,6 +3827,11 @@ ${r.text}`,
       heldKey = modelKey(ctx.model);
       heldProvider = ctx.model.provider;
       heldModelId = ctx.model.id;
+    }
+    applyToolLoadout();
+    // like billion's stand-down notice: name what we found and where to pick it, one line, only when there is a choice
+    if (foreignProviders.length) {
+      ctx.ui.notify(`slice-of-pi: subagent providers found: ${providerList.join(", ")} \u00b7 pick in /lease, now ${providerName}`, "info");
     }
     await startServer();
     // turn one is served with polled state rather than an empty map, but a fleet that is down must not make session start crawl

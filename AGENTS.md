@@ -129,6 +129,8 @@ cannot be unstored, only rewritten.
   later claim by the same session is judged afresh.
 - Eviction detected mid-turn is deferred to `agent_settled`, which then chooses between moving and parking and
   must never drop it.
+- A chosen provider's plugin keeps its own settings. We route to its runner and never edit, mirror or
+  emulate its config from our plugin.
 - Delegation is stated every turn and never enforced by refusing local work, since the cost is reasoning rather
   than tool calls. Do not reintroduce a bound on `bash` or `read`, it was measured and removed, a strong model
   delegated with zero refusals and a weak one answered 127000 characters out of recall.
@@ -162,7 +164,7 @@ cannot be unstored, only rewritten.
 
 | Path | What |
 |---|---|
-| `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, and the three tools |
+| `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, and the fleet tools |
 | `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
 | `extension/transcript.ts` | the children view, widget child rows, sidecar transcript parsing and body lines, pure |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
@@ -173,7 +175,7 @@ cannot be unstored, only rewritten.
 - `npm test` runs `test/run.mjs`, one child per suite so an open handle cannot hang the gate silently, then
   leakcheck. `npm pack --dry-run` prints the published file list.
 - One suite is `node --experimental-strip-types test/score.test.mjs`, the rest are `fit`, `park`, `identity`,
-  `leaseidle`, `naming`, `delegate`, and `smoke` as plain `node test/smoke.mjs`.
+  `leaseidle`, `naming`, `providers` and `smoke` as plain `node test/smoke.mjs`.
 - `timeout 240 pi -p "Reply with exactly: ok"` from a directory using this extension proves the real pi loader
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,

@@ -45,7 +45,16 @@ import {
   type ServerIdentityInput,
   type TaskClass,
 } from "./scoring.ts";
-import { childBodyLines, childWidgetLines, clip, durOf, lastToolName, scrollWindow } from "./transcript.ts";
+import {
+  childBodyLines,
+  childWidgetLines,
+  clip,
+  durOf,
+  endedTurn,
+  lastToolName,
+  parseTranscript,
+  scrollWindow,
+} from "./transcript.ts";
 
 // pi does not export its Model type, and this is the object ctx.model hands us
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -2038,13 +2047,32 @@ export default function (pi: ExtensionAPI) {
 
   // killing is what a stuck child needs, SIGTERM gives it the chance to exit cleanly
   function killChildJob(job: ChildJob): boolean {
-    if (job.status !== "running" || !job.pid) return false;
+    // an adopted child whose turn ended sits on stdin with nobody to feed it, so a finished one is closeable when we adopted it
+    const killable = job.status === "running" || (job.rediscovered === true && childAlive(job.pid));
+    if (!killable || !job.pid) return false;
     try {
       process.kill(job.pid, "SIGTERM");
     } catch {
       return false;
     }
     return true;
+  }
+
+  // a reloaded session holds no pipe, so a surviving child's own transcript is the only record of how it ended
+  function adoptedResult(sid: string): { text: string; endedAt?: number } | undefined {
+    const raw = readChildTranscript(sid);
+    return raw === undefined ? undefined : endedTurn(parseTranscript(raw));
+  }
+
+  // its turn ended while no instance of this plugin owned the pipes, the transcript carries the answer back into the run
+  function reapFinishedChild(job: ChildJob, turn: { text: string; endedAt?: number }): void {
+    job.status = "done";
+    job.code = null; // no exit code to read, the header says ended rather than a number we never saw
+    job.finishedAt = turn.endedAt ?? Date.now(); // the sidecar timestamp is when the turn really closed
+    job.out = keepTail(job.out, turn.text);
+    // its turn is over and nobody owns its stdin, so the orphan gets the one signal a normal finish sends
+    killChildJob(job);
+    pruneChildJobs();
   }
 
   // a reloaded session finds children that outlived it, one manifest per child, adopted only by its owner
@@ -2057,6 +2085,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     let adopted = 0;
+    let recovered = 0;
     for (const f of files) {
       if (!f.endsWith(".json")) continue;
       const sid = f.slice(0, -".json".length);
@@ -2096,11 +2125,18 @@ export default function (pi: ExtensionAPI) {
         runner: typeof m.runner === "string" ? m.runner : NATIVE_PROVIDER,
       };
       childJobs.set(sid, job);
+      const ended = adoptedResult(sid);
+      if (ended !== undefined) {
+        reapFinishedChild(job, ended);
+        recovered++;
+        continue;
+      }
       // a peer must see through childSids that this child is ours, and dispatch must not stack a second child on its box
       childKeys.set(sid, job.key);
       reservedKeys.add(job.key);
       adopted++;
     }
+    if (recovered > 0) notify?.(`slice-of-pi: recovered ${recovered} finished child result(s) written before the reload`, "info");
     if (adopted > 0) {
       notify?.(`slice-of-pi: re-attached ${adopted} child(ren) that outlived the reload`, "info");
       startRediscoverPoll();
@@ -2115,6 +2151,12 @@ export default function (pi: ExtensionAPI) {
       let anyAlive = false;
       for (const j of childJobs.values()) {
         if (!j.rediscovered || j.status !== "running") continue;
+        const ended = adoptedResult(j.id);
+        if (ended !== undefined) {
+          // the turn is over and no pipe will report it, so the transcript ends the job and returns its answer
+          reapFinishedChild(j, ended);
+          continue;
+        }
         if (childAlive(j.pid)) {
           anyAlive = true;
           continue;

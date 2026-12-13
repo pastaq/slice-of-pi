@@ -126,6 +126,22 @@ export function childWidgetLines(children: { label: string; elapsedMs: number; l
   return lines;
 }
 
+// a child's turn is over when its last message is an assistant answer with a stop reason and no call left open,
+// a live child ends its last entry on a tool call or a tool result, so this distinguishes done from still working
+export function endedTurn(entries: TranscriptEntry[]): { text: string; endedAt?: number } | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type !== "message" || !isObj(entry.message)) continue;
+    const m = entry.message;
+    if (m.role !== "assistant" || typeof m.stopReason !== "string") return undefined;
+    const blocks = blocksOf(m.content);
+    if (blocks.some((b) => b.type === "toolCall")) return undefined;
+    const at = Date.parse(str(entry.timestamp) ?? "");
+    return { text: textOfBlocks(blocks), endedAt: Number.isFinite(at) ? at : undefined };
+  }
+  return undefined;
+}
+
 export function childBodyLines(out: string, err: string, transcript: string | undefined): string[] {
   if (transcript !== undefined) {
     const lines = transcriptLines(parseTranscript(transcript));

@@ -11,6 +11,7 @@ import { spawn, execFile } from "node:child_process";
 import { hostname, homedir, tmpdir } from "node:os";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens, getLastAssistantUsage, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
@@ -121,6 +122,63 @@ function isEntryType(type: unknown, kind: string): boolean {
 // the subagent providers we know how to hand work to, native is always available
 const NATIVE_PROVIDER = PKG_ID;
 export const FOREIGN_PROVIDERS: Record<string, string> = { "pi-subagents": "pi-subagents", "billion-context": "billion-context" };
+
+export const PROVIDER_MONITOR: Record<string, string> = { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet" };
+
+// pi-subagents shows work owned by another extension in its fleet view, one display record per job
+export type ProviderRunRecord = {
+  id: string;
+  sessionId: string;
+  source: string;
+  label: string;
+  state: "running" | "completed" | "failed" | "stopped";
+  startedAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  currentAction?: string;
+};
+
+export function providerRunRecord(
+  job: { id: string; task: string; provider: string; modelId: string; startedAt: number },
+  sessionId: string,
+  state: ProviderRunRecord["state"],
+  now: number,
+): ProviderRunRecord {
+  const rec: ProviderRunRecord = {
+    id: job.id,
+    sessionId,
+    source: PKG_ID,
+    label: clip(job.task, 160),
+    state,
+    startedAt: job.startedAt,
+    updatedAt: now,
+    currentAction: `${job.provider}/${job.modelId}`.slice(0, 160),
+  };
+  if (state !== "running") rec.endedAt = now;
+  return rec;
+}
+
+export type ProviderRunApi = {
+  registerExternalRun?: (run: ProviderRunRecord) => unknown;
+  updateExternalRun?: (sessionId: string, id: string, patch: Partial<ProviderRunRecord>) => unknown;
+};
+
+// their update throws for an id it never saw and their register throws for one it did, so a row is written either way
+export function writeProviderRun(api: ProviderRunApi, rec: ProviderRunRecord): void {
+  // they take an absent end time on a live row, so a re-publish clears a stale one
+  const patch = { state: rec.state, updatedAt: rec.updatedAt, endedAt: rec.endedAt, currentAction: rec.currentAction };
+  try {
+    api.updateExternalRun?.(rec.sessionId, rec.id, patch);
+    return;
+  } catch {
+    // no row for this job yet, it was never registered or the registry died with an earlier process
+  }
+  try {
+    api.registerExternalRun?.(rec);
+  } catch {
+    // their registry is full or a reload re-registered the same job, the row it holds stands
+  }
+}
 
 // a package counts as a provider when it declares a pi extension entry that is really on disk
 export function providerEntries(modulesDir: string, known: string[] = Object.keys(FOREIGN_PROVIDERS)): Array<{ name: string; entry: string }> {
@@ -350,7 +408,8 @@ export default function (pi: ExtensionAPI) {
   let subagentMode: SubagentMode = "remote"; // an entry from before the tri-state starts off, see session_start
   let legacySubagents = false;
   // foreign subagent plugins found at start, native is always in the list
-  const foreignProviders = providerEntries(`${join(homedir(), ".pi/agent/npm/node_modules")}`);
+  const providerModulesDir = join(homedir(), ".pi/agent/npm/node_modules");
+  const foreignProviders = providerEntries(providerModulesDir);
   const providerList = [NATIVE_PROVIDER, ...foreignProviders.map((p) => p.name)];
   let providerName = providerList.includes(cfg.subagentProvider) ? cfg.subagentProvider : NATIVE_PROVIDER;
   let heldKey: string | undefined; // key we claim while leasingEnabled
@@ -1254,6 +1313,7 @@ export default function (pi: ExtensionAPI) {
     const c = queueCounts(queue);
     if (c.waiting || c.running) parts.push(`queue: ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
     if (evicting) parts.push("\u21c4 evicted, migrating");
+    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
     // running children add their own lines below, a live progress row each, then the view hint, then the count
     const running = [...childJobs.values()].filter((j) => j.status === "running");
     const childLines = childWidgetLines(
@@ -2070,6 +2130,15 @@ export default function (pi: ExtensionAPI) {
     job.code = null; // no exit code to read, the header says ended rather than a number we never saw
     job.finishedAt = turn.endedAt ?? Date.now(); // the sidecar timestamp is when the turn really closed
     job.out = keepTail(job.out, turn.text);
+    publishProviderRun(job, "completed");
+    removeChildManifest(job.id);
+    childKeys.delete(job.id);
+    reservedKeys.delete(job.key);
+    try {
+      deliverChild(job, { text: turn.text, code: null });
+    } catch {
+      // a session that cannot take a message this early still keeps the answer in the job for fleet_results
+    }
     // its turn is over and nobody owns its stdin, so the orphan gets the one signal a normal finish sends
     killChildJob(job);
     pruneChildJobs();
@@ -2131,6 +2200,7 @@ export default function (pi: ExtensionAPI) {
         recovered++;
         continue;
       }
+      publishProviderRun(job, "running");
       // a peer must see through childSids that this child is ours, and dispatch must not stack a second child on its box
       childKeys.set(sid, job.key);
       reservedKeys.add(job.key);
@@ -2163,6 +2233,7 @@ export default function (pi: ExtensionAPI) {
         }
         j.status = "done";
         j.finishedAt = Date.now();
+        publishProviderRun(j, "stopped"); // no exit code to read, so the row says stopped and not completed
         removeChildManifest(j.id);
         childKeys.delete(j.id);
         reservedKeys.delete(j.key);
@@ -2213,6 +2284,39 @@ export default function (pi: ExtensionAPI) {
     return kept.length > CHILD_OUT_KEEP ? kept.slice(-CHILD_OUT_KEEP) : kept;
   }
 
+
+  // pi-subagents lists work owned by another extension in its fleet view through a registry held on
+  // a global Symbol, so importing their copy shares their state rather than duplicating it
+  let providerRunApi: ProviderRunApi | null | undefined;
+
+  async function loadProviderRunApi(): Promise<typeof providerRunApi> {
+    if (providerRunApi !== undefined) return providerRunApi;
+    try {
+      const mod = await import(pathToFileURL(join(providerModulesDir, "pi-subagents", "bundle", "external-runs.js")).href);
+      providerRunApi = typeof mod.registerExternalRun === "function" ? mod : null;
+    } catch {
+      providerRunApi = null; // pi-subagents is not installed here, there is no fleet view to feed
+    }
+    return providerRunApi;
+  }
+
+  // their registry keys rows by the pi session, the same identity they resolve for themselves
+  function parentSessionId(): string {
+    const sm: any = ctxRef?.sessionManager;
+    const id = sm?.getSessionFile?.() ?? sm?.getSessionId?.();
+    return typeof id === "string" ? id : "";
+  }
+
+  // one display row for our job in the provider's view, fail open, a rejected record changes nothing else
+  function publishProviderRun(job: ChildJob, state: ProviderRunRecord["state"]): void {
+    if (job.runner !== "pi-subagents") return;
+    const sid = parentSessionId();
+    if (!sid) return;
+    void loadProviderRunApi().then((api) => {
+      if (api) writeProviderRun(api, providerRunRecord(job, sid, state, Date.now()));
+    });
+  }
+
   function startChild(
     model: { provider: string; id: string },
     task: string,
@@ -2245,6 +2349,7 @@ export default function (pi: ExtensionAPI) {
       runner: providerName,
     };
     childJobs.set(job.id, job);
+    publishProviderRun(job, "running");
     const done = new Promise<{ text: string; code: number | null }>((resolveP, reject) => {
       // a child keeps a session sidecar in scratch space so the children view can show its tool calls
       const sessionArgs: string[] = [];
@@ -2379,6 +2484,7 @@ export default function (pi: ExtensionAPI) {
       child.on("error", (e) => {
         job.status = "done";
         job.finishedAt = Date.now();
+        publishProviderRun(job, "failed");
         pruneChildJobs();
         childKeys.delete(childSid);
         childProcs.delete(childSid);
@@ -2391,6 +2497,7 @@ export default function (pi: ExtensionAPI) {
         job.code = code;
         job.status = "done";
         job.finishedAt = Date.now();
+        publishProviderRun(job, code === 0 ? "completed" : "failed");
         pruneChildJobs();
         childKeys.delete(childSid);
         childProcs.delete(childSid);
@@ -3350,6 +3457,28 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
   }
 
   // the provider row, which runner children go through, bare cycles the discovered list
+  // the runner choice belongs to the person, so it goes to the file every session reads at start, other keys untouched
+  function saveProviderSetting(name: string): void {
+    const file = join(homedir(), ".pi/agent", `${PKG_ID}.json`);
+    let cfg: Record<string, unknown> = {};
+    if (existsSync(file)) {
+      try {
+        const parsed = parseJson(readFileSync(file, "utf8"));
+        if (!parsed || typeof parsed !== "object") return;
+        cfg = parsed as Record<string, unknown>;
+      } catch {
+        // a file we cannot read stays as it is, since overwriting it would take another key with it
+        return;
+      }
+    }
+    cfg.subagentProvider = name;
+    try {
+      writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`);
+    } catch {
+      // a home we cannot write leaves the choice for this session only
+    }
+  }
+
   function setProviderFor(ctx: ExtensionCommandContext, name: string): void {
     const want = name.trim().toLowerCase();
     if (want && !providerList.includes(want)) {
@@ -3357,6 +3486,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
       return;
     }
     providerName = want ? want : providerList[(providerList.indexOf(providerName) + 1) % providerList.length];
+    saveProviderSetting(providerName);
     persistFlags();
     ctx.ui.notify(`slice-of-pi: subagent provider ${providerName === NATIVE_PROVIDER ? "slice-of-pi, children run as plain focused tasks" : providerName}`, "info");
     renderWidget();

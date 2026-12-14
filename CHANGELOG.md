@@ -4,6 +4,27 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.6.0] - 2026-12-14
+
+### Features
+
+- name the runner inside a package that declares many extensions
+- inspect children in a framed two-pane view
+- show our children in the provider's own fleet view
+- route fleet children through a chosen subagent provider
+
+### Bug fixes
+
+- close the child and settings holes found in review
+- read the answer of a child that finished while we were away
+- end a child cleanly and clear sidecars that lost their owner
+
+### Chores
+
+- clear the pi-lens sweep on index.ts
+- describe the runner choice, the child end rules and the view
+- pin the fleet key in the suites that fake peers
+
 ## [0.5.0] - 2026-12-12
 
 ### Features

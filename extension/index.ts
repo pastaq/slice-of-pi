@@ -135,10 +135,15 @@ function isEntryType(type: unknown, kind: string): boolean {
 const NATIVE_PROVIDER = PKG_ID;
 // the chord that opens our children view, the settings file may name another
 const CHILD_SHORTCUT = "alt+s";
-export const FOREIGN_PROVIDERS: Record<string, string> = { "pi-subagents": "pi-subagents", "billion-context": "billion-context" };
+// name to runner extension inside the package, empty means the first declared pi extension, a package with many extensions names its own
+export const FOREIGN_PROVIDERS: Record<string, string> = {
+  "pi-subagents": "",
+  "billion-context": "",
+  "pi-better-harness": "extensions/subagents/index.ts",
+};
 
 // the monitor each known provider owns, alt+s opens it instead of ours when that provider is selected
-export const PROVIDER_MONITOR: Record<string, string> = { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet" };
+export const PROVIDER_MONITOR: Record<string, string> = { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet", "pi-better-harness": "subagents" };
 
 // pi-subagents shows work owned by another extension in its fleet view, one display record per job
 export type ProviderRunRecord = {
@@ -201,7 +206,7 @@ export function providerEntries(modulesDir: string, known: string[] = Object.key
   for (const name of known) {
     try {
       const pkg = JSON.parse(readFileSync(`${modulesDir}/${name}/package.json`, "utf8")) as { pi?: { extensions?: string[] } };
-      const rel = pkg?.pi?.extensions?.[0];
+      const rel = FOREIGN_PROVIDERS[name] || pkg?.pi?.extensions?.[0];
       if (rel && existsSync(join(modulesDir, name, rel))) found.push({ name, entry: join(modulesDir, name, rel) });
     } catch {
       // a package that is not installed or unreadable simply is not a provider

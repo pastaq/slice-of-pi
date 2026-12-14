@@ -30,12 +30,23 @@ try {
   mkdirSync(`${dir}/gamma-broken`, { recursive: true });
   writeFileSync(`${dir}/gamma-broken/package.json`, JSON.stringify({ name: "gamma-broken", pi: { extensions: ["./dist/missing.js"] } }));
 
+  mkdirSync(`${dir}/pi-better-harness/extensions/sandbox`, { recursive: true });
+  mkdirSync(`${dir}/pi-better-harness/extensions/subagents`, { recursive: true });
+  writeFileSync(`${dir}/pi-better-harness/package.json`, JSON.stringify({ name: "pi-better-harness", pi: { extensions: ["extensions/sandbox/index.ts", "extensions/subagents/index.ts"] } }));
+  writeFileSync(`${dir}/pi-better-harness/extensions/sandbox/index.ts`, "");
+  writeFileSync(`${dir}/pi-better-harness/extensions/subagents/index.ts`, "");
+
   const found = providerEntries(dir, ["alpha-agents", "beta-plain", "gamma-broken", "delta-absent"]);
   assert.deepEqual(found.map((p) => p.name), ["alpha-agents"], "only a declared entry that exists on disk is a provider");
   assert.equal(found[0].entry, `${dir}/alpha-agents/bundle/index.js`, "the entry is the absolute path the child spawns with");
 
   assert.deepEqual(providerEntries(`${dir}/no-such-dir`), [], "a missing modules dir simply has no providers");
   assert.deepEqual(providerEntries(dir, ["beta-plain"]), [], "a package without a pi extension declaration is not a provider");
+
+  // the table names the runner inside a package that declares many extensions, so discovery skips its first entry
+  const harness = providerEntries(dir, ["pi-better-harness"]);
+  assert.deepEqual(harness.map((p) => p.name), ["pi-better-harness"], "a table name in the known list is discovered");
+  assert.equal(harness[0].entry, `${dir}/pi-better-harness/extensions/subagents/index.ts`, "the runner entry is the named one, not the first declared");
 
   const real = providerEntries(`${process.env.HOME}/.pi/agent/npm/node_modules`);
   for (const p of real) {
@@ -44,10 +55,10 @@ try {
   }
 
   // the known table holds the subagent systems we route to, and nothing that merely shares the ecosystem
-  assert.deepEqual(Object.keys(FOREIGN_PROVIDERS).sort(), ["billion-context", "pi-subagents"], "the known table names both providers and nothing else");
+  assert.deepEqual(Object.keys(FOREIGN_PROVIDERS).sort(), ["billion-context", "pi-better-harness", "pi-subagents"], "the known table names the three runners and nothing else");
 
   // alt+s opens the monitor a provider owns, and the native runner keeps our own view
-  assert.deepEqual(PROVIDER_MONITOR, { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet" }, "each known provider names the command it owns");
+  assert.deepEqual(PROVIDER_MONITOR, { "pi-subagents": "subagents-fleet", "billion-context": "acp-fleet", "pi-better-harness": "subagents" }, "each known provider names the command it owns");
 
   // the pi-subagents fleet row we publish for one of our jobs, their registry caps identity and text at 160
   const longTask = "x".repeat(400);

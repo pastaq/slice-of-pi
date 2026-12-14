@@ -10,6 +10,7 @@ import {
   FOREIGN_PROVIDERS,
   PROVIDER_MONITOR,
   chordOf,
+  configObject,
   orphanSidecars,
   providerEntries,
   providerRunRecord,
@@ -120,7 +121,13 @@ try {
   assert.equal(chordOf(undefined), "alt+s", "an absent setting keeps the default");
   assert.equal(chordOf(""), "alt+s", "an empty setting keeps the default");
   assert.equal(chordOf(null), "alt+s");
-  console.log("all assertions passed (provider discovery, known table, absent dirs, ownerless sidecars, chords)");
+  // an array passes a plain object test yet reads as all defaults, so it must count as no file
+  assert.equal(configObject(JSON.parse("[]")), undefined, "an empty array is not settings");
+  assert.equal(configObject(JSON.parse('[{"subagentProvider": "alpha-agents"}]')), undefined, "an array of objects is not settings");
+  assert.equal(configObject(JSON.parse("\"slice-of-pi\"")), undefined, "a bare string is not settings");
+  assert.equal(configObject(null), undefined);
+  assert.deepEqual(configObject({ subagentProvider: "alpha-agents" }), { subagentProvider: "alpha-agents" }, "a real object survives");
+  console.log("all assertions passed (provider discovery, known table, absent dirs, ownerless sidecars, chords, settings shape)");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

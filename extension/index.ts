@@ -9,7 +9,7 @@
 
 import { spawn, execFile } from "node:child_process";
 import { hostname, homedir, tmpdir } from "node:os";
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import http from "node:http";
@@ -101,6 +101,13 @@ export async function fleetText(res: Response, max = FLEET_BODY_MAX): Promise<st
     }
     text += decode.decode(value, { stream: true });
   }
+}
+
+// json stores land through a temp file and a rename, so a concurrent reader sees the old file or the new one and never half a file
+function writeJsonAtomic(file: string, text: string): void {
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, file);
 }
 
 // a fleet reply we could not read or could not parse is the same thing, no value
@@ -308,6 +315,12 @@ export function chordOf(value: unknown, fallback = CHILD_SHORTCUT): string {
   return parts.length === 0 ? base : `${parts.join("+")}+${base}`;
 }
 
+// a settings file must parse to an object, an array or a primitive is treated as no file since reading its properties only yields defaults
+export function configObject(parsed: unknown): Record<string, unknown> | undefined {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  return parsed as Record<string, unknown>;
+}
+
 export function loadConfig(): {
   portBase: number;
   portSpan: number;
@@ -323,8 +336,11 @@ export function loadConfig(): {
   let cfg: Record<string, unknown> = {};
   for (const file of [`${PKG_ID}.json`]) {
     try {
-      cfg = JSON.parse(readFileSync(`${homedir()}/.pi/agent/${file}`, "utf8"));
-      break;
+      const parsed = configObject(JSON.parse(readFileSync(`${homedir()}/.pi/agent/${file}`, "utf8")));
+      if (parsed) {
+        cfg = parsed;
+        break;
+      }
     } catch {
       /* optional file, either name */
     }
@@ -2008,7 +2024,7 @@ export default function (pi: ExtensionAPI) {
   };
   const childJobs = new Map<string, ChildJob>();
   // the live process and last steering text per child, a steering message rides the child's rpc stdin
-  const childProcs = new Map<string, { proc: ReturnType<typeof spawn>; steer?: string }>();
+  const childProcs = new Map<string, { proc: ReturnType<typeof spawn>; steer?: string; steerAt?: number }>();
   // a finished job is history, and a session that runs children all day cannot keep every one of them
   const CHILD_HISTORY = 8;
   // a chatty child streams for as long as it runs, so only the tail it ends on is kept
@@ -2051,6 +2067,11 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // the /lease id names the process and changes every restart, the session file names the same session across one, so the manifest keys ownership on it
+  function ownerToken(): string {
+    return parentSessionId() || sessionId;
+  }
+
   // a child outlives a reload, the manifest on disk is what ties a surviving pid back to this session
   function childManifestPath(sid: string): string {
     return join(childSessionDir(), `${sid}.json`);
@@ -2059,11 +2080,12 @@ export default function (pi: ExtensionAPI) {
   function writeChildManifest(sid: string, job: ChildJob): void {
     try {
       mkdirSync(childSessionDir(), { recursive: true });
-      writeFileSync(
+      // a half-written manifest would poison adoption, so it lands through the atomic seam
+      writeJsonAtomic(
         childManifestPath(sid),
         JSON.stringify({
           sid,
-          owner: sessionId,
+          owner: ownerToken(),
           pid: job.pid,
           startedAt: job.startedAt,
           provider: job.provider,
@@ -2125,14 +2147,21 @@ export default function (pi: ExtensionAPI) {
 
   // a child we spawned keeps its rpc channel, an adopted one never had one, so a rider is possible for half the roster
   function sendChildLine(job: ChildJob, type: "steer" | "follow_up" | "abort", message?: string): boolean {
-    const stdin = childProcs.get(job.id)?.proc.stdin;
+    const entry = childProcs.get(job.id);
+    const stdin = entry?.proc.stdin;
     if (!stdin) return false;
-    const line = message === undefined ? { id: "ab1", type } : { id: type === "steer" ? "st1" : "fu1", type, message };
+    const msgId = type === "steer" ? "st1" : "fu1";
+    const line = message === undefined ? { id: "ab1", type } : { id: msgId, type, message };
     try {
       stdin.write(`${JSON.stringify(line)}\n`);
     } catch {
       // the pipe is gone, the child has already ended
       return false;
+    }
+    // words written while the child sat settled are remembered, get_messages runs them instead of closing over them
+    if (message !== undefined && entry) {
+      entry.steer = message;
+      entry.steerAt = Date.now();
     }
     return true;
   }
@@ -2197,7 +2226,8 @@ export default function (pi: ExtensionAPI) {
         removeChildManifest(sid);
         continue;
       }
-      if (!m || m.owner !== sessionId) {
+      // the process id also matches so a manifest written before the session-file owner existed still adopts within its own process
+      if (!m || (m.owner !== ownerToken() && m.owner !== sessionId)) {
         // another session's child is left alone, a dead pid is garbage from a session that never came back
         if (m && !childAlive(m.pid)) removeChildManifest(sid);
         continue;
@@ -2402,7 +2432,8 @@ export default function (pi: ExtensionAPI) {
       }
       // rpc mode keeps the channel open after the first prompt, so a running child can be steered
       const flags = ["--mode", "rpc", "--no-extensions", ...sessionArgs, "--model", `${model.provider}/${model.id}`];
-      const provider = foreignProviders.find((p) => p.name === providerName);
+      // the runner is re-resolved at spawn so a package installed or fixed since session start reaches the child
+      const provider = providerEntries(providerModulesDir).find((p) => p.name === providerName);
       if (provider) {
         // the chosen runner rides in the child, its plugin answers there while we still pick box and model
         flags.splice(flags.indexOf("--no-extensions"), 1);
@@ -2427,6 +2458,8 @@ export default function (pi: ExtensionAPI) {
       let lastPush = 0;
       let lineBuf = "";
       let finalText = "";
+      // the settle we read the answer at, steering written after it was never consumed by the child
+      let lastSettleAt = 0;
       type RpcRecord = {
         type?: string;
         id?: string;
@@ -2452,6 +2485,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (rec.type === "agent_settled") {
+          lastSettleAt = Date.now();
           try {
             child.stdin?.write(`${JSON.stringify({ id: "gm1", type: "get_messages" })}\n`);
           } catch {
@@ -2462,17 +2496,6 @@ export default function (pi: ExtensionAPI) {
         if (rec.type !== "response") return;
         if (rec.success === false) {
           job.err = keepTail(job.err, `${String(rec.error ?? "rpc error")}\n`);
-          if (rec.command === "steer") {
-            // an idle child rejects a steer, the same words enter as a follow-up instead
-            const entry = childProcs.get(childSid);
-            try {
-              if (entry?.steer) {
-                child.stdin?.write(`${JSON.stringify({ id: "fu1", type: "follow_up", message: entry.steer })}\n`);
-              }
-            } catch {
-              // the channel is gone, the run already ended
-            }
-          }
           return;
         }
         if (rec.command === "get_messages" && rec.id === "gm1") {
@@ -2487,7 +2510,19 @@ export default function (pi: ExtensionAPI) {
               break;
             }
           }
-          // the answer is read and nobody steers a finished child, so EOF takes the process and its announce port with it
+          const entry = childProcs.get(childSid);
+          // steering written after the settled turn was queued into an idle child and would die with it, so it runs as a fresh prompt first
+          if (entry?.steer && (entry.steerAt ?? 0) > lastSettleAt) {
+            const pending = entry.steer;
+            entry.steer = undefined;
+            try {
+              child.stdin?.write(`${JSON.stringify({ id: "p2", type: "prompt", message: pending })}\n`);
+              return;
+            } catch {
+              // the channel is gone, the close below takes the run
+            }
+          }
+          // the answer is read and no steering waits, so EOF takes the process and its announce port with it
           closeChildProc(child);
         }
       };
@@ -3169,6 +3204,7 @@ export default function (pi: ExtensionAPI) {
         return { isError: true, content: [{ type: "text", text: `job ${job.id} is not running any more` }], details: undefined };
       }
       entry.steer = message;
+      entry.steerAt = Date.now();
       try {
         entry.proc.stdin?.write(`${JSON.stringify({ id: "st1", type: "steer", message })}\n`);
       } catch {
@@ -3623,9 +3659,9 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
     let cfg: Record<string, unknown> = {};
     if (existsSync(file)) {
       try {
-        const parsed = parseJson(readFileSync(file, "utf8"));
-        if (!parsed || typeof parsed !== "object") return;
-        cfg = parsed as Record<string, unknown>;
+        const parsed = configObject(parseJson(readFileSync(file, "utf8")));
+        if (!parsed) return;
+        cfg = parsed;
       } catch {
         // a file we cannot read stays as it is, since overwriting it would take another key with it
         return;
@@ -3633,7 +3669,7 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
     }
     cfg.subagentProvider = name;
     try {
-      writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`);
+      writeJsonAtomic(file, `${JSON.stringify(cfg, null, 2)}\n`);
     } catch {
       // a home we cannot write leaves the choice for this session only
     }
@@ -4209,6 +4245,9 @@ ${r.text}`,
     if (foreignProviders.length) {
       ctx.ui.notify(`slice-of-pi: subagent providers found: ${providerList.join(", ")} \u00b7 pick in /lease, now ${providerName}`, "info");
     }
+    if (envOf("SUBAGENT_PROVIDER")) {
+      ctx.ui.notify(`slice-of-pi: the environment pins the runner to ${providerName}, /lease still saves the file but the environment wins`, "info");
+    }
     await startServer();
     // turn one is served with polled state rather than an empty map, but a fleet that is down must not make session start crawl
     const grace = new Promise((r) => { const t = setTimeout(r, 1500); t.unref?.(); });
@@ -4256,8 +4295,30 @@ ${r.text}`,
     // dropping them makes this session's claim disappear at once and frees the port for the next session here
     // children are not killed, since SIGKILL mid-request corrupts KV cache state on a shared box
     // a quit leaves nobody to read a result, so each child is asked to exit through its stdin, and reload, new or resume keep them running
+    // pi exits the process after shutdown, so an unref'd backstop timer would die with it, one detached helper delivers the delayed signal for every pid we no longer hold a timer for
     if (event.reason === "quit") {
-      for (const entry of childProcs.values()) closeChildProc(entry.proc);
+      const pids: number[] = [];
+      for (const entry of childProcs.values()) {
+        closeChildProc(entry.proc, false);
+        if (entry.proc.pid) pids.push(entry.proc.pid);
+      }
+      for (const j of childJobs.values()) {
+        if (j.rediscovered && j.status === "running" && j.pid && childAlive(j.pid)) pids.push(j.pid);
+      }
+      if (pids.length) {
+        try {
+          spawn("sh", ["-c", `sleep 8; kill -TERM ${pids.join(" ")} 2>/dev/null`], { stdio: "ignore" }).unref();
+        } catch {
+          // no helper could start, so signal now rather than never
+          for (const pid of pids) {
+            try {
+              process.kill(pid, "SIGTERM");
+            } catch {
+              // already gone
+            }
+          }
+        }
+      }
     }
     const srv = server;
     server = undefined;

@@ -105,8 +105,7 @@ async function main() {
     isIdle: () => true,
     ui: {
       notify: (m) => notes.push(String(m)),
-      setWidget: (_id, lines) => widgets.push(lines.join("\n")),
-      setStatus: () => {},
+      setStatus: (_id, s) => widgets.push(String(s)),
       select: async () => undefined,
       custom: undefined,
       theme: { fg: (_c, s) => s },
@@ -238,7 +237,7 @@ async function main() {
       assert.equal(afterLease, null, `moving onto a VPN-only box must release the claim, not move it: ${afterLease}`);
       assert.match(notes.slice(armFrom).join(" | "), /lease released/, "the move reports the release");
       const w = widgets[widgets.length - 1] ?? "";
-      assert.doesNotMatch(w, /holding /, `nothing is held after the move: ${w}`);
+      assert.match(w, /\u2691 off/, `nothing is held after the move: ${w}`);
 
       // a move onto another claimable box does carry the claim, that is the intended semantics
       const otherLeasable = models.find((m) => m.provider === "bbb_big");

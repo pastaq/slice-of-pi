@@ -1362,26 +1362,24 @@ export default function (pi: ExtensionAPI) {
     else if (here?.state === "unreachable" || here?.state === "error") slotState = "down";
     // total server count, even before the first successful poll
     const total = providers.size || new Set(fleetModels().map((m) => identityOf(m.provider))).size;
-    // the line is built from fragments joined by one separator, so each state has its own place
-    // lease is this session's own flag, and at most one holder concerns this line either way
-    const parts = [
-      `\u26c1 fleet: ${idle}/${total} idle`,
-      `slot: ${slotState}`,
-      leaseText(),
-      subagentText(),
-    ];
+    // one compact line in the common status bar, icons carry the states and rare states append their words
+    let leaseCell = "\u2691 off";
+    if (leasingEnabled && heldKey) {
+      leaseCell = `\u2691 ${boxNameOf(heldKey)}`;
+      if (leaseExpired) leaseCell += " lent";
+    }
+    const parts = [`\u26c1 ${idle}/${total} idle`, `\u29c8 ${slotState}`, leaseCell, `\u2690 ${subagentMode}`];
     if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.tag} holds it`);
-    parts.push(myPort ? `announce:${myPort}` : "announce (silent!)");
+    parts.push(myPort ? `\u21c6 :${myPort}` : "\u21c6 silent");
     // the counts come from the entries, since a bounded wait frees a slot while its child lives on
     const c = queueCounts(queue);
-    if (c.waiting || c.running) parts.push(`queue: ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
-    if (evicting) parts.push("\u21c4 evicted, migrating");
-    ctx.ui.setWidget(PKG_ID, [parts.join(" \u00b7 ")]);
-    // the per-child rows live in the viewer now, so the bar keeps only the pointer and a live count
+    if (c.waiting || c.running) parts.push(`\u2261 ${c.waiting} waiting${c.running ? `, ${c.running} running` : ""}`);
+    if (evicting) parts.push("\u21bb migrating");
+    // a live child adds its count and the chord that opens the viewer, the per-child detail lives there
     let live = 0;
     for (const j of childJobs.values()) if (j.status === "running") live++;
-    const hint = live ? `subagents ${live} running \u00b7 view ${cfg.childShortcut}` : `view subagents: ${cfg.childShortcut}`;
-    if (typeof ctx.ui.setStatus === "function") ctx.ui.setStatus(PKG_ID, hint);
+    if (live) parts.push(`\u2316 (${live}) ${cfg.childShortcut}`);
+    if (typeof ctx.ui.setStatus === "function") ctx.ui.setStatus(PKG_ID, `slice-of-pi: ${parts.join(" \u00b7 ")}`);
   }
 
   // a compact one-line description of a candidate for the prompt block, the long rankLine is for /rank

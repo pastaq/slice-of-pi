@@ -100,7 +100,7 @@ async function main() {
     modelRegistry: { getAll: () => models, getApiKeyAndHeaders: async () => ({ ok: false }) },
     compact: (o) => { compacted++; setTimeout(() => o?.onComplete?.({}), 20); },
     isIdle: () => true,
-    ui: { notify: (m) => notes.push(String(m)), setWidget: (_i, l) => widgets.push(l.join("\n")), setStatus: () => {}, select: async () => undefined, custom: undefined, theme: { fg: (_c, s) => s } },
+    ui: { notify: (m) => notes.push(String(m)), setWidget: () => {}, setStatus: (_i, s) => widgets.push(String(s)), select: async () => undefined, custom: undefined, theme: { fg: (_c, s) => s } },
   };
   const tools = {};
   const pi = {

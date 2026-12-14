@@ -96,20 +96,22 @@ async function main() {
     },
     modelRegistry: { getAll: () => models, getApiKeyAndHeaders: async () => ({ ok: false }) },
     ui: {
-      notify: (msg, kind) => notes.push(String(msg)),
-      setWidget: (_id, lines) => widgets.push(lines.join("\n")),
-      setStatus: () => {},
+      notify: (msg, _kind) => notes.push(String(msg)),
+      setStatus: (_id, s) => widgets.push(String(s)),
       select: async () => undefined,
       custom: undefined,
       theme: { fg: (_c, s) => s },
     },
   };
   const pi = {
-    on: (ev, fn) => (handlers[ev] ||= []).push(fn),
+      on: (ev, fn) => {
+        if (!handlers[ev]) handlers[ev] = [];
+        handlers[ev].push(fn);
+      },
     registerCommand: (n, c) => (commands[n] = c),
     registerTool: (t) => (tools[t.name] = t),
     appendEntry: () => {},
-    sendMessage: (msg, opts) => {
+    sendMessage: (_msg, opts) => {
       if (opts?.customType === "compact") compacted++;
     },
     setModel: async (m) => {
@@ -146,7 +148,7 @@ async function main() {
   assert.equal(ctx.model.provider, "lan_box", "an idle session is not churned off the model it merely lent out");
   assert.equal(compacted, 0, "nothing of ours was running, so nothing had to be compacted");
   assert.match(since(n1), /auto-released lan_box\/alpha\.m after \d+s unused/, "the human is told, in names not hashes");
-  assert.match(widgets[widgets.length - 1] ?? "", /\u2691 holding [^·]+ \u00b7 lent out while idle/, `widget shows the lent-out state: ${widgets[widgets.length - 1]}`);
+  assert.match(widgets[widgets.length - 1] ?? "", /\u2691 [^·]+ lent \u00b7 \u2690/, `the bar shows the lent-out state: ${widgets[widgets.length - 1]}`);
 
   // the peer-side rule, judged from a record shaped exactly like the wire one
   // this half does not need the holder to cooperate at all
@@ -193,7 +195,6 @@ async function main() {
     ts: new Date().toISOString(),
   });
   const thief = await foreignAnnounce(Number(process.env.SLICE_OF_PI_PORT) + 1, thiefRec);
-  const n2 = notes.length;
   await sleep(1500);
   assert.equal(compacted, 0, "we do not flee a box nothing of ours is running on");
   assert.equal(ctx.model.provider, "lan_box", "we stay put on the model we lent out");

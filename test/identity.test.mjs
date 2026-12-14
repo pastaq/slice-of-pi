@@ -101,8 +101,8 @@ const sent = [];
     modelRegistry: { getAll: () => models, getApiKeyAndHeaders: async () => ({ ok: false }) },
     ui: {
       notify: (msg, kind) => notes.push(String(msg)),
-      setWidget: (_id, lines) => widgets.push(lines.join("\n")),
-      setStatus: () => {},
+      setWidget: () => {},
+      setStatus: (_id, s) => widgets.push(String(s)),
       select: async () => undefined,
       custom: undefined,
       theme: { fg: (_c, s) => s },
@@ -138,7 +138,7 @@ const sent = [];
   assert.ok(/^\d+\.\d+\.\d+$/.test(announce.v), `semver in the announce: ${announce.v}`);
 
   const fleet = notes.find((n) => n.startsWith("fleet view")) ?? "";
-  const widget = widgets[widgets.length - 1] ?? "";
+  const bar = widgets[widgets.length - 1] ?? "";
 
   // dedup is derived from the servers, not their names
   assert.match(fleet, /^fleet view \(.*2 server\(s\) from live fingerprints/, `header counts live servers:\n${fleet}`);
@@ -146,13 +146,12 @@ const sent = [];
   assert.equal(serverLines.length, 2, `2 physical servers from 3 provider entries, got:\n${fleet}`);
   assert.match(fleet, /addresses folded into one slot: (lan_box·loopback \+ lan_box_vpn·loopback|lan_box_vpn·loopback \+ lan_box·loopback)/, "both addresses reported as one slot");
   assert.doesNotMatch(fleet, /other_box.*folded/, "the distinct server is not folded in");
-  assert.match(widget, /fleet: 2\/2 idle/, `widget counts servers, not provider entries: ${widget}`);
+  assert.match(bar, /\u26c1 2\/2 idle/, `the bar counts servers, not provider entries: ${bar}`);
   // the widget line as the human asked for it, our own box's state and this session's lease flag
   // not a tally of what strangers hold
-  assert.match(widget, /slot: idle/, `widget shows whether the box we are on is free: ${widget}`);
-  assert.match(widget, /\u2691 holding lan_box \u00b7 expiration: \d+ min/, `the flag and the claim read as one merged fragment: ${widget}`);
-  assert.match(widget, /subagents: remote/, "and where subagents may run is on the line: ${widget}");
-  assert.doesNotMatch(widget, /remote claim/, "no claim tally in the status line");
+  assert.match(bar, /\u29c8 idle/, `the bar shows whether the box we are on is free: ${bar}`);
+  assert.match(bar, /\u2691 lan_box \u00b7 \u2690 remote/, `the filled flag is the claim and the outline flag is the delegation mode: ${bar}`);
+  assert.doesNotMatch(bar, /remote claim/, "no claim tally in the status line");
 
   // the claim is self-describing, what the server runs and what we call it
   assert.ok(typeof announce.leasingFp === "string" && announce.leasingFp.includes("aaaa-model"), "claim publishes the live fingerprint of the claimed server");
@@ -344,7 +343,7 @@ const sent = [];
     assert.equal(after.leasingName ?? null, null, "no claim name survives the move either");
     assert.match(notes.slice(armFrom).join(" | "), /lease released/, "the move reports the release");
     const w = widgets[widgets.length - 1] ?? "";
-    assert.doesNotMatch(w, /holding /, `nothing is held after the move: ${w}`);
+    assert.match(w, /\u2691 off/, `nothing is held after the move: ${w}`);
     const stFrom = notes.length;
     await commands.lease.handler("status", ctx);
     assert.match(notes.slice(stFrom).join(" | "), /lease: none/, "the flag stays on with no box here to hold");
@@ -366,7 +365,7 @@ const sent = [];
   // once released, the flag is what changes in the status line, not a tally of claims held by others
   {
     const w = widgets[widgets.length - 1] ?? "";
-    assert.match(w, /lease: off/, `a released lease reads off: ${w}`);
+    assert.match(w, /\u2691 off/, `a released lease reads off: ${w}`);
   }
 
   // eviction, a foreign session claims the model we are talking on while we hold nothing

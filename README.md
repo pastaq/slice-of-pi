@@ -61,18 +61,27 @@ Every session that has the plugin serves `GET /lease` on port 8790 upward and po
 `127.0.0.1` every 5 seconds. Discovery is `tailscale status --json`. No state is stored anywhere, a dead
 session disappears at the next poll.
 
-The line above the editor carries the fleet state:
+The common status bar carries the fleet state in one compact line:
 
 ```text
-⛁ fleet: 3/5 idle · slot: idle · ⚑ holding gpu1 · expiration: 30 min · subagents: remote · announce:8790
+slice-of-pi: ⛁ 3/5 idle · ⧈ idle · ⚑ gpu1 · ⚐ remote · ⇆ :8790
 ```
 
-`slot:` is the box this conversation runs on and it is live rather than poll-stale, because the session's
-own turn or one of its children on that server reads busy at once. While children run the status bar gains
-the running count and the chord that opens the children view:
+| icon | state | reads |
+| --- | --- | --- |
+| `⛁` | fleet | idle servers over total, peers' claims do not count as idle |
+| `⧈` | this box | `idle`, `busy`, `down`, or `n/a` for a cloud or API model, live rather than poll-stale since your own turn or child reads busy at once |
+| `⚑` | lease | the box you hold, `off` when nothing is held, `lent` while an idle lease has lent the box out |
+| `⚐` | delegation | where children may run, `remote`, `local` or `off`, the outline flag so it reads apart from the lease |
+| `⇆` | announce | your port, or `silent` when the server could not bind |
+| `≡` | queue | your queued work, only while something waits or runs |
+| `↻` | eviction | `migrating`, only while your conversation is being moved off a claimed box, chosen so it cannot be read as the announce arrows |
+| `⌖` | children | running count and the chord that opens the children view, only while children run |
+
+A parked session appends `parked on <box> · <tag> holds it`, the tag naming the holder, and says nothing else in place of guessing a landing spot.
 
 ```text
-subagents 2 running · view alt+s
+slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚐ remote · ⇆ :8790 · ≡ 2 waiting · ⌖ (2) alt+s
 ```
 
 ### Commands

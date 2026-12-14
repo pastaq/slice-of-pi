@@ -4,6 +4,16 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.6.1] - 2026-12-14
+
+### Bug fixes
+
+- Use pi footer instead of custom widget for fleet status.
+
+### Chores
+
+- Update README.md
+
 ## [0.6.0] - 2026-12-14
 
 ### Features

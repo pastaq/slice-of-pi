@@ -103,6 +103,9 @@ export async function fleetText(res: Response, max = FLEET_BODY_MAX): Promise<st
   }
 }
 
+// one JSON domain type, the honest shape before callers narrow it
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
 // json stores land through a temp file and a rename, so a concurrent reader sees the old file or the new one and never half a file
 function writeJsonAtomic(file: string, text: string): void {
   const tmp = `${file}.tmp-${process.pid}`;
@@ -111,10 +114,10 @@ function writeJsonAtomic(file: string, text: string): void {
 }
 
 // a fleet reply we could not read or could not parse is the same thing, no value
-function parseJson(text: string | null): unknown {
+function parseJson(text: string | null): JsonValue {
   if (text === null) return null;
   try {
-    return JSON.parse(text);
+    return JSON.parse(text) as JsonValue;
   } catch {
     return null;
   }
@@ -558,8 +561,8 @@ export default function (pi: ExtensionAPI) {
   // a server identity is a content hash or a provider name, short and without whitespace
   // anything else is a peer publishing something we cannot key on, such as a raw /props fingerprint from its own machine
   // never echo that into user-visible text
-  const isSrvId = (v: string): boolean => !!v && !/\s/.test(v) && v.length <= 64;
-  const saneModel = (v: string): boolean => !!v && !/\s/.test(v) && v.length <= 80;
+  const isSrvId = (v: string): boolean => v.length > 0 && !/\s/.test(v) && v.length <= 64;
+  const saneModel = (v: string): boolean => v.length > 0 && !/\s/.test(v) && v.length <= 80;
 
   const displayKey = (key: string): string => {
     if (!key) return key;
@@ -708,8 +711,9 @@ export default function (pi: ExtensionAPI) {
     const out: string[] = [];
     try {
       for (const m of ctxRef?.modelRegistry.getAll() ?? []) {
-        if (!isFleetHost(m.baseUrl)) continue;
-        const h = new URL(m.baseUrl!).hostname;
+        const base = m.baseUrl;
+        if (!base || !isFleetHost(base)) continue;
+        const h = new URL(base).hostname;
         // probe tailnet and LAN addresses, LAN answers faster and reaches boxes whose tailnet peer is asleep
         // duplicates seen on both are collapsed by sessionId in pollPeers
         if (isTsIp(h) || /^192\.168\./.test(h)) out.push(h);
@@ -851,8 +855,8 @@ export default function (pi: ExtensionAPI) {
   async function fetchProps(model: any, baseUrl: string): Promise<any | null> {
     let apiKey: string | undefined;
     try {
-      const auth = await ctxRef!.modelRegistry.getApiKeyAndHeaders(model);
-      apiKey = auth.ok ? auth.apiKey : undefined;
+      const auth = await ctxRef?.modelRegistry.getApiKeyAndHeaders(model);
+      apiKey = auth?.ok ? auth.apiKey : undefined;
     } catch {
       /* ignore */
     }
@@ -892,8 +896,8 @@ export default function (pi: ExtensionAPI) {
 
     const reps = new Map<string, { provider: string; baseUrl: string; kind: HostKind; model: any }>();
     for (const m of fleetModels()) {
-      if (reps.has(m.provider)) continue;
-      reps.set(m.provider, { provider: m.provider, baseUrl: m.baseUrl!, kind: hostKind(safeHost(m.baseUrl)), model: m });
+      if (reps.has(m.provider) || !m.baseUrl) continue;
+      reps.set(m.provider, { provider: m.provider, baseUrl: m.baseUrl, kind: hostKind(safeHost(m.baseUrl)), model: m });
     }
 
     // fingerprints are sticky on failure, a brief outage or a 401 keeps the last known one
@@ -933,7 +937,7 @@ export default function (pi: ExtensionAPI) {
     const nextId = new Map<string, string>();
     const nextName = new Map<string, string>();
     for (const [rep, list] of members) {
-      const fpOf = list.map((m) => fpByProvider.get(m.provider)?.fp).find((f): f is string => !!f) ?? null;
+      const fpOf = list.map((m) => fpByProvider.get(m.provider)?.fp).find((f): f is string => typeof f === "string") ?? null;
       // content hash identity, every session computes the same id for a box whichever address its models.json reaches
       // so a lease taken over LAN blocks the tailnet entry too, while two boxes running byte-identical GGUFs stay distinct
       const id = fpOf ? `srv-${createHash("sha1").update(fpOf).digest("hex").slice(0, 10)}` : rep;
@@ -988,8 +992,9 @@ export default function (pi: ExtensionAPI) {
   function fleetGroups(): Map<string, Variant[]> {
     const byProvider = new Map<string, Variant>();
     for (const m of ctxRef?.modelRegistry.getAll() ?? []) {
-      if (!isFleetHost(m.baseUrl) || byProvider.has(m.provider)) continue;
-      byProvider.set(m.provider, { provider: m.provider, baseUrl: m.baseUrl!, kind: hostKind(safeHost(m.baseUrl)), model: m });
+      const base = m.baseUrl;
+      if (!base || !isFleetHost(base) || byProvider.has(m.provider)) continue;
+      byProvider.set(m.provider, { provider: m.provider, baseUrl: base, kind: hostKind(safeHost(base)), model: m });
     }
     const groups = new Map<string, Variant[]>();
     for (const v of byProvider.values()) {
@@ -1016,8 +1021,8 @@ export default function (pi: ExtensionAPI) {
           // LAN first, try the most local address and fall through to tailnet
           let apiKey: string | undefined;
           try {
-            const auth = await ctxRef!.modelRegistry.getApiKeyAndHeaders(v.model);
-            apiKey = auth.ok ? auth.apiKey : undefined;
+            const auth = await ctxRef?.modelRegistry.getApiKeyAndHeaders(v.model);
+            apiKey = auth?.ok ? auth.apiKey : undefined;
           } catch {
             /* ignore */
           }
@@ -1030,7 +1035,8 @@ export default function (pi: ExtensionAPI) {
             const rttMs = Date.now() - t0;
             const data = parseJson(await fleetText(res));
             if (Array.isArray(data)) {
-              const busy = data.filter((s: { is_processing?: boolean }) => s.is_processing).length;
+              const servers = data as Array<{ is_processing?: boolean }>;
+              const busy = servers.filter((s) => s.is_processing).length;
               const tps = await measureTps(id, url, headers, busy, prev?.tps ?? null);
               const prefillTps = measurePrefill(id, data, prev?.prefillTps ?? null);
               slots.set(id, {
@@ -1096,8 +1102,11 @@ export default function (pi: ExtensionAPI) {
   // sampled only across intervals where a slot was processing, so an idle server never fakes a speed
   // EWMA smoothed, and absent falls back to an estimate
   async function measureTps(provider: string, slotsEndpoint: string, headers: Record<string, string>, busy: number, prevTps: number | null): Promise<number | null> {
+    // the allowlist already held before this call, checking it at the sink keeps a future caller from widening it
+    if (!isFleetHost(slotsEndpoint)) return prevTps;
+    const url = slotsEndpoint.replace(/\/slots$/, "/metrics");
     try {
-      const res = await fetch(slotsEndpoint.replace(/\/slots$/, "/metrics"), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
       const txt = await fleetText(res);
       if (txt === null) return prevTps;
       const m = txt.match(/^\s*(?:llm:|llama:)?(?:eval|generation)_tokens_total\s+(\d+(?:\.\d+)?)/m);
@@ -1152,7 +1161,7 @@ export default function (pi: ExtensionAPI) {
       if (!includeOwn && (key === currentKey || (leasingEnabled && key === heldKey))) continue; // busy running us
       const s = slots.get(identityOf(m.provider));
       const prof = cfg.profiles[key] ?? cfg.profiles[m.provider];
-      const isOwn = !!ownKey && key === ownKey;
+      const isOwn = Boolean(ownKey) && key === ownKey;
       let exclude: string | undefined;
       if (!s) exclude = "not polled yet";
       else if (s.state === "unreachable") exclude = `unreachable (${s.error || "?"})`;
@@ -1166,7 +1175,7 @@ export default function (pi: ExtensionAPI) {
       }
       // a box this session leases is never a dispatch target, a 1-slot server cannot serve our own turn
       // and a child at once, the child queues behind us while we sit waiting on it, a deadlock not a gain
-      if (leasingEnabled && !!heldKey && key === heldKey && !leaseExpired) exclude = "leased to this session, never tasked";
+      if (leasingEnabled && heldKey && key === heldKey && !leaseExpired) exclude = "leased to this session, never tasked";
       const claim = leasedByOther(key);
       if (!exclude && claim) exclude = `claimed by ${peerTag(claim)}`;
       // evidence order, what the server says it serves through /props, then the id and name in models.json
@@ -1241,7 +1250,7 @@ export default function (pi: ExtensionAPI) {
     const i = key.indexOf("/");
     const srv = i > 0 ? key.slice(0, i) : key;
     const local = idForFingerprint(fp);
-    return !!local && local !== srv;
+    return Boolean(local) && local !== srv;
   }
 
   function holdersOf(key: string): PeerSession[] {
@@ -1626,8 +1635,8 @@ export default function (pi: ExtensionAPI) {
   // IDLE-RELEASE
 
   // only activity on the key we claim counts as use of the claimed box, activity on another model must not keep a lease alive
-  const usingHeldKey = () => !!heldKey && !!ctxRef?.model && modelKey(ctxRef.model) === heldKey;
-  const childOnHeldKey = () => !!heldKey && [...childKeys.values()].some((k) => k === heldKey);
+  const usingHeldKey = () => Boolean(heldKey) && ctxRef !== null && Boolean(ctxRef.model) && modelKey(ctxRef.model) === heldKey;
+  const childOnHeldKey = () => Boolean(heldKey) && [...childKeys.values()].some((k) => k === heldKey);
 
   // stamp real use of the claimed box, the timestamp every peer judges by
   function noteLeaseUse(): void {
@@ -1836,7 +1845,9 @@ export default function (pi: ExtensionAPI) {
     const reasons = new Map<string, number>();
     for (const c of ranked) {
       if (!c.exclude) continue;
-      const why = c.exclude.includes("claimed by") ? "leased" : c.exclude.startsWith("busy") ? "busy" : "unreachable";
+      let why = "unreachable";
+      if (c.exclude.includes("claimed by")) why = "leased";
+      else if (c.exclude.startsWith("busy")) why = "busy";
       reasons.set(why, (reasons.get(why) ?? 0) + 1);
     }
     const parts = [...reasons.entries()].map(([why, n]) => `${n} ${why}`);
@@ -2398,7 +2409,7 @@ export default function (pi: ExtensionAPI) {
   ): { job: ChildJob; done: Promise<{ text: string; code: number | null }> } {
     const bin = envOf("BIN") || "pi";
     const key = `${identityOf(model.provider)}/${model.id}`;
-    const onHeld = !!heldKey && key === heldKey;
+    const onHeld = Boolean(heldKey) && key === heldKey;
     // register before it starts, a peer must see through childSids that this child is ours and not a rival holder
     childKeys.set(childSid, key);
     // a child on the leased box is use of it, so the lease must not idle-release under its own running work
@@ -2650,7 +2661,11 @@ export default function (pi: ExtensionAPI) {
             }
             return { jobs, index };
           };
-          const cut = (s: string, w: number): string => (w <= 0 ? "" : s.length > w ? `${s.slice(0, Math.max(0, w - 1))}\u2026` : s);
+          const cut = (s: string, w: number): string => {
+            if (w <= 0) return "";
+            if (s.length > w) return `${s.slice(0, Math.max(0, w - 1))}\u2026`;
+            return s;
+          };
           const pad = (s: string, w: number): string => `${s}${" ".repeat(Math.max(0, w - visibleWidth(s)))}`;
           const padLeft = (s: string, w: number): string => `${" ".repeat(Math.max(0, w - visibleWidth(s)))}${s}`;
           const edge = (s: string): string => theme.fg("border", s);
@@ -2664,7 +2679,9 @@ export default function (pi: ExtensionAPI) {
           };
           // the roster is cut before it is coloured, so the width math never counts escape codes
           const rosterRow = (j: ChildJob, w: number, isSel: boolean): string => {
-            const glyph = j.status === "running" ? "\u2699" : okJob(j) ? "\u2713" : "\u2717";
+            let glyph = "\u2717";
+            if (j.status === "running") glyph = "\u2699";
+            else if (okJob(j)) glyph = "\u2713";
             const state = stateOf(j);
             const label = cut(`${isSel ? "\u25b8" : " "} ${glyph} ${j.provider}/${j.modelId}`, w - state.length - 1);
             return theme.fg(isSel ? "accent" : "muted", pad(`${label} ${state}`, w));
@@ -2900,7 +2917,7 @@ export default function (pi: ExtensionAPI) {
   function jobLines(): string[] {
     const all = [...childJobs.values()];
     const live = all.filter((j) => j.status === "running");
-    const doneJobs = all.filter((j) => j.status === "done").slice(-CHILD_HISTORY).reverse();
+    const doneJobs = all.filter((j) => j.status === "done").sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0)).slice(0, CHILD_HISTORY);
     const lines: string[] = [];
     lines.push(live.length ? `running (${live.length}):` : "running: none");
     for (const j of live)
@@ -2970,13 +2987,11 @@ export default function (pi: ExtensionAPI) {
       const claims = [...peers.values()].filter((r) => claimOf(r));
       lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} \u00b7 ${peerTag(r)}`).join(", ")}` : "claimed by others: none");
       lines.push(cfg.fleetKey ? "claims are signed with the fleet key" : "claims are unsigned, set fleetKey so a stranger cannot move us");
-      lines.push(
-        !leasingEnabled || !heldKey
-          ? `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`
-          : leaseExpired
-            ? `this session idle-released ${displayKey(heldKey)} — not blocking anyone, and using it again takes it back (whoever is on it then compacts and migrates)`
-            : `this session claims ${displayKey(heldKey)} on model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"}`,
-      );
+      let claimLine = "";
+      if (!leasingEnabled || !heldKey) claimLine = `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`;
+      else if (leaseExpired) claimLine = `this session idle-released ${displayKey(heldKey)} — not blocking anyone, and using it again takes it back (whoever is on it then compacts and migrates)`;
+      else claimLine = `this session claims ${displayKey(heldKey)} on model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"}`;
+      lines.push(claimLine);
       // show our own server too, with the own-slot flag on it is a legitimate target
       // rankLine spells out its price of queueing behind your turn and evicting your prefix cache, so the choice is informed
       lines.push(
@@ -3148,9 +3163,16 @@ export default function (pi: ExtensionAPI) {
         const caveat = own
           ? "\n\n(note: ran on this session's own server, which serves one request at a time, so your next turn re-reads its prefix cache)"
           : "";
-        const head = r.gaveUp
-          ? `ran ${model.provider}/${model.id} for ${Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`
-          : `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : ""}${chosen?.measuredTps ? `, ${chosen.measuredTps.toFixed(0)} decode tok/s` : chosen?.measuredPrefillTps ? `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s` : ""}${own ? " \u00b7 OWN SLOT" : ""}) \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]`;
+        const rtt = chosen?.rttMs ? `, ${Math.round(chosen.rttMs)}ms` : "";
+        let speed = "";
+        if (chosen?.measuredTps) speed = `, ${chosen.measuredTps.toFixed(0)} decode tok/s`;
+        else if (chosen?.measuredPrefillTps) speed = `, ${chosen.measuredPrefillTps.toFixed(0)} prefill tok/s`;
+        let head = "";
+        if (r.gaveUp) {
+          head = `ran ${model.provider}/${model.id} for ${Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`;
+        } else {
+          head = `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${rtt}${speed}${own ? " \u00b7 OWN SLOT" : ""}) \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]`;
+        }
         return {
           // a wait that released is not a failure, the child is still going and reports itself later
           isError: r.code !== 0 && !r.gaveUp,
@@ -3563,10 +3585,10 @@ export default function (pi: ExtensionAPI) {
       ? `\nCurrently on it: ${peerTag(others[0])}, they are the ones being pushed out. Their running turn finishes first.`
       : "";
     persistFlags();
+    const autoLine = autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off";
     ctx.ui.notify(
       leasingEnabled && heldKey
-        ? `slice-of-pi: ${displayKey(heldKey)} is now exclusively yours (announcing on :${myPort ?? "?"})${rivalNote}
-auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
+        ? `slice-of-pi: ${displayKey(heldKey)} is now exclusively yours (announcing on :${myPort ?? "?"})${rivalNote}\nauto-release: ${autoLine}`
         : "slice-of-pi: could not claim that model",
       "info",
     );
@@ -3742,18 +3764,18 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
         }
         if (which === "autolease") {
           if (lower === "status") {
-            ctx.ui.notify(
-              `slice-of-pi: auto-release ${autoRelease ? `ON — a lease unused for ${minsOf(leaseIdleMs)} is released, then re-claimed on next use` : "OFF — held until released"} \u00b7 ${
-                heldKey ? `${displayKey(heldKey)}${leaseExpired ? " (currently idle-released)" : ` (claimed, last use ${minsOf(Math.max(0, Date.now() - lastLeaseUseAt))} ago)`}` : "no claim held"
-              }`,
-              "info",
-            );
+            const autoCell = autoRelease ? `ON — a lease unused for ${minsOf(leaseIdleMs)} is released, then re-claimed on next use` : "OFF — held until released";
+            let claimCell = "no claim held";
+            if (heldKey) {
+              if (leaseExpired) claimCell = `${displayKey(heldKey)} (currently idle-released)`;
+              else claimCell = `${displayKey(heldKey)} (claimed, last use ${minsOf(Math.max(0, Date.now() - lastLeaseUseAt))} ago)`;
+            }
+            ctx.ui.notify(`slice-of-pi: auto-release ${autoCell} \u00b7 ${claimCell}`, "info");
           } else if (/^[0-9]+(\.[0-9]+)?$/.test(lower)) {
             // a bare number sets the interval, which is the thing people actually want
             setLeaseIdleFor(ctx, Number(lower));
           } else if (lower && lower !== "on" && lower !== "off") {
             ctx.ui.notify(`slice-of-pi: /lease autolease takes on | off | 5 | 15 | 30 | 60 — got "${tail}"`, "error");
-            return;
           } else {
             setAutoReleaseFor(ctx, nextFlag(lower, autoRelease));
           }
@@ -3823,10 +3845,11 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
       }
       const key = ctx.model ? displayKey(modelKey(ctx.model)) : "no model";
       const leaseable = leaseScope(ctx.model).ok;
+      const leaseValue = leasingEnabled ? "enabled" : "disabled";
       await ctx.ui.custom((tui, theme, _kb, done) => {
         // a model this session cannot reach on the local network is not claimable, so the row reads dim not available and carries no values at all
         const leaseItem: SettingItem = leaseable
-          ? { id: "lease", label: `Lease model · ${key}`, currentValue: leasingEnabled ? "enabled" : "disabled", values: ["enabled", "disabled"] }
+          ? { id: "lease", label: `Lease model · ${key}`, currentValue: leaseValue, values: ["enabled", "disabled"] }
           : {
               id: "lease",
               label: `Lease model · ${key}`,
@@ -3929,14 +3952,14 @@ auto-release: ${autoRelease ? `on \u00b7 ${minsOf(leaseIdleMs)} idle` : "off"}`
 
   // one place that reports every flag and the claim, so there is no per-flag status command to remember
   function leaseStatus(ctx: ExtensionCommandContext): void {
-    const claim = heldKey
-      ? leaseExpired
-        ? `${displayKey(heldKey)} idle-released \u00b7 lent to others`
-        : `${displayKey(heldKey)} claimed${holdersOf(heldKey).length ? ` (+${holdersOf(heldKey).map((r) => peerTag(r)).join("; ")})` : ""}`
-      : "nothing claimed";
-    const rank = lastRank
-      ? `ranked ${clockOf(lastRank.at)} (${lastRank.trigger}) — best free ${lastRank.best ? rankLine(lastRank.best) : "none"}`
-      : "not ranked yet";
+    let claim = "nothing claimed";
+    if (heldKey) {
+      const holders = holdersOf(heldKey);
+      if (leaseExpired) claim = `${displayKey(heldKey)} idle-released \u00b7 lent to others`;
+      else claim = `${displayKey(heldKey)} claimed${holders.length ? ` (+${holders.map((r) => peerTag(r)).join("; ")})` : ""}`;
+    }
+    const bestCell = lastRank?.best ? rankLine(lastRank.best) : "none";
+    const rank = lastRank ? `ranked ${clockOf(lastRank.at)} (${lastRank.trigger}) — best free ${bestCell}` : "not ranked yet";
     ctx.ui.notify(
       [
         `${PKG_ID} v${PKG_VERSION} · announce :${myPort ?? "NOT BOUND"} · ${peers.size} peer session(s) seen`,
@@ -4029,7 +4052,7 @@ ${r.text}`,
         return;
       }
       const scoped = ctx.scopedModels?.length ? (ctx.scopedModels as any[]).map((s) => s.model) : ctx.modelRegistry.getAll();
-      const theme = ctx.ui.theme as any;
+      const theme = ctx.ui.theme as { fg(tone: string, text: string): string };
       const cur = ctx.model ? modelKey(ctx.model) : "";
       // LAN and tailnet twins of one server collapse to a single entry, the representative address we poll successfully, LAN first
       // cloud providers are never deduped, only our own boxes
@@ -4068,7 +4091,9 @@ ${r.text}`,
         // claim is a detail for the refusal and for /rank, so no holder tag reaches a row.
         const flags = `${other || mine ? " \u2691" : ""}${key === cur ? " \u25c0" : ""}`;
         // a red row and a green row are how a claim reads at a glance, so the whole row keeps its colour
-        const whole = other ? "error" : mine ? "success" : "";
+        let whole = "";
+        if (other) whole = "error";
+        else if (mine) whole = "success";
         rows.push({
           m,
           cells: [m.name || m.id, m.provider, reach, fleet && slot?.nCtx ? kOf(slot.nCtx) : ""],
@@ -4147,7 +4172,7 @@ ${r.text}`,
             const mm = ctxRef?.modelRegistry.getAll().find((x) => x.provider === prov);
             return `${prov}·${hostKind(safeHost(mm?.baseUrl))}`;
           })
-          .sort();
+          .sort((a, b) => a.localeCompare(b));
         const cap = ctxLabel(st.nCtx);
         lines.push(
           `  ${st.provider.padEnd(22)} ${st.state.padEnd(11)} ${String(cell).padEnd(6)} ${cap.padEnd(9)} ${speed.padEnd(11)} ${st.error || st.url}`,
@@ -4353,7 +4378,7 @@ ${r.text}`,
     ctxRef = ctx;
     const key = modelKey(event.model);
     if (leasedByOther(key)) {
-      await bounce(event.model, (event as any).previousModel);
+      await bounce(event.model, (event as { previousModel?: typeof event.model }).previousModel);
       return;
     }
     // our own moves carry the lease with them, see moveClaimWithSession

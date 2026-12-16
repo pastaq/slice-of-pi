@@ -240,7 +240,7 @@ export const KIND_RANK: Record<HostKind, number> = { loopback: 0, lan: 1, tailne
 // models.json lists one llama.cpp server under several addresses, a LAN entry and a tailnet entry
 // GET /props fingerprints the GGUF path, slot count, context size, quant and vocab tokens a server actually runs
 // two addresses reporting one fingerprint are the same process listening on two interfaces
-// the tailscale hostname per 100.x address is the contradiction guard, two hostnames are two machines even on byte-identical models
+// the tailscale machine label is the contradiction guard, from a 100.x address or a proven LAN CurAddr, two labels are two machines even on identical models
 // identical host and port is trivially the same server
 // groupProviders folds these signals with union-find
 // an entry with an unknown fingerprint stays its own identity, fail-open, a duplicate beats merging two real machines
@@ -274,13 +274,17 @@ export interface ServerIdentityInput {
   provider: string;
   kind: HostKind;
   fp?: string | null; // live /props fingerprint, null or undefined means unknown
-  tsHost?: string | null; // tailscale hostname for this entry's 100.x address
+  tsHost?: string | null; // tailscale machine label, from the entry's 100.x address or a proven LAN CurAddr
+  host?: string | null; // the entry's own hostname, the same-address check under strict
   hostPort?: string; // normalized baseUrl host and port
 }
 
 // fold entries into one identity per physical server, returning provider to canonical provider
 // canonical is the most local address, ties by shorter then alphabetical name, so what gets shown is the LAN entry
-export function groupProviders(entries: ServerIdentityInput[]): Map<string, string> {
+// strict says the tailscale CLI answered this cycle, so an address without a machine label is not ignorance,
+// and two unlabeled addresses on different hosts are two machines rather than one process on two interfaces
+export function groupProviders(entries: ServerIdentityInput[], opts?: { strict?: boolean }): Map<string, string> {
+  const strict = opts?.strict === true;
   const parent = new Map<string, string>();
   for (const e of entries) if (!parent.has(e.provider)) parent.set(e.provider, e.provider);
   const find = (x: string): string => {
@@ -294,10 +298,19 @@ export function groupProviders(entries: ServerIdentityInput[]): Map<string, stri
     }
     return root;
   };
+  // each root carries its machine label, so a chain of merges cannot smuggle two known machines together
+  const rootLabel = new Map<string, string | null>();
+  for (const e of entries) rootLabel.set(e.provider, e.tsHost ? e.tsHost.toLowerCase() : null);
   const union = (a: string, b: string) => {
     const ra = find(a);
     const rb = find(b);
-    if (ra !== rb) parent.set(ra, rb);
+    if (ra === rb) return;
+    const la = rootLabel.get(ra) ?? null;
+    const lb = rootLabel.get(rb) ?? null;
+    if (la && lb && la !== lb) return; // two known machines never become one
+    parent.set(ra, rb);
+    rootLabel.set(rb, la ?? lb);
+    rootLabel.delete(ra);
   };
 
   const byFp = new Map<string, ServerIdentityInput[]>();
@@ -311,16 +324,14 @@ export function groupProviders(entries: ServerIdentityInput[]): Map<string, stri
   for (const group of byHostPort.values()) for (let i = 1; i < group.length; i++) union(group[0].provider, group[i].provider);
 
   // same running model and config means same process
-  // unless tailscale says the two addresses belong to different machines
-  const hostOf = new Map(entries.map((e) => [e.provider, e.tsHost ?? null]));
+  // unless the machine labels say two different machines, or strict says two unlabeled
+  // addresses on different hosts are simply different machines
   for (const group of byFp.values()) {
     for (let i = 0; i < group.length; i++) {
       for (let j = i + 1; j < group.length; j++) {
         const a = group[i];
         const b = group[j];
-        const ha = hostOf.get(a.provider);
-        const hb = hostOf.get(b.provider);
-        if (ha && hb && ha !== hb) continue; // distinct machines, do not merge
+        if (strict && !a.tsHost && !b.tsHost && a.host !== b.host) continue;
         union(a.provider, b.provider);
       }
     }

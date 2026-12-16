@@ -4,6 +4,18 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.6.2] - 2026-12-16
+
+### Bug fixes
+
+- identity id anchored to the machine label, not the shared fingerprint
+- machine-label aware grouping, no transitive bridges
+
+### Chores
+
+- synthetic-block addresses in the grouping fixtures
+- fixed tailscale stub so the identity suite reads no host fleet
+
 ## [0.6.1] - 2026-12-14
 
 ### Bug fixes

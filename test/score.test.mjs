@@ -193,9 +193,9 @@ assert.equal(dup.get("two"), "one", "same host:port → same server");
 // machine labels from a LAN CurAddr proof, the two boxes of an identical-config fleet stay two servers
 // an unlabeled entry between two labeled ones must not bridge them, the chain used to merge transitively
 const chain = [
-  { provider: "alpha-lan", kind: "lan", fp: fpDeskA, host: "192.168.1.21", tsHost: "alpha" },
-  { provider: "quiet-lan", kind: "lan", fp: fpDeskA, host: "192.168.*.22" },
-  { provider: "beta-lan", kind: "lan", fp: fpDeskA, host: "192.16**.23", tsHost: "beta" },
+  { provider: "alpha-lan", kind: "lan", fp: fpDeskA, host: "192.***.99.21", tsHost: "alpha" },
+  { provider: "quiet-lan", kind: "lan", fp: fpDeskA, host: "192.***.99.22" },
+  { provider: "beta-lan", kind: "lan", fp: fpDeskA, host: "192.***.99.23", tsHost: "beta" },
 ];
 const chainGroup = groupProviders(chain, { strict: true });
 assert.equal(chainGroup.get("quiet-lan"), "alpha-lan", "one labeled and one unlabeled still merge fail-open, the twin invariant");
@@ -204,8 +204,8 @@ const chainRev = groupProviders([...chain].reverse(), { strict: true });
 assert.equal(chainRev.get("quiet-lan"), "beta-lan", "the block holds in either order, the quiet entry joins whichever labeled machine it met first");
 
 // strict same-address tightening, tailscale answered and neither entry carries a label
-const quietA = { provider: "quiet-a", kind: "lan", fp: fpDeskA, host: "192.168.5.31" };
-const quietB = { provider: "quiet-b", kind: "lan", fp: fpDeskA, host: "192.16**.5.32" };
+const quietA = { provider: "quiet-a", kind: "lan", fp: fpDeskA, host: "192.***.99.31" };
+const quietB = { provider: "quiet-b", kind: "lan", fp: fpDeskA, host: "192.***.99.32" };
 const quietSplit = groupProviders([quietA, quietB], { strict: true });
 assert.notEqual(quietSplit.get("quiet-a"), quietSplit.get("quiet-b"), "strict: two unlabeled addresses on different hosts are two machines");
 const quietSame = groupProviders([{ ...quietA }, { ...quietB, host: quietA.host }], { strict: true });
@@ -216,8 +216,8 @@ assert.equal(quietOpen.get("quiet-b"), "quiet-a", "no tailscale data: the finger
 // both faces of one twin proven to a single machine, the label folds them even under strict
 const twinProof = groupProviders(
   [
-    { provider: "twin-lan", kind: "lan", fp: fpDeskA, host: "192.168.9.41", tsHost: "gamma" },
-    { provider: "twin-vpn", kind: "tailnet", fp: fpDeskA, host: "100.101.9.41", tsHost: "gamma" },
+    { provider: "twin-lan", kind: "lan", fp: fpDeskA, host: "192.***.99.41", tsHost: "gamma" },
+    { provider: "twin-vpn", kind: "tailnet", fp: fpDeskA, host: "***.***.*.41", tsHost: "gamma" },
   ],
   { strict: true },
 );

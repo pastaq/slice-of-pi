@@ -7,7 +7,7 @@ import http from "node:http";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { claimSigOf, claimSigned, fingerprintProps } from "../extension/scoring.ts";
-import { foreignAnnounce, readLease, sleep } from "./harness.mjs";
+import { foreignAnnounce, readLease, sleep, stubTailscale } from "./harness.mjs";
 
 // an invented key, this is the suite that proves a claim has to be signed to move anything
 const FLEET_KEY = "test-fleet-key";
@@ -79,6 +79,9 @@ async function main() {
   process.env.SLICE_OF_PI_PORT = "18890";
   process.env.SLICE_OF_PI_POLL_MS = "1000";
   process.env.SLICE_OF_PI_FLEET_KEY = FLEET_KEY; // so this suite covers the signed path, not only the unsigned one
+  // a fixed tailscale view with no peers, so the suite's identity evidence comes from the mock
+  // servers' /props and never from whatever fleet runs on the machine executing the suite
+  stubTailscale({ Self: { HostName: "stub-host" }, Peer: {} });
   const { default: factory } = await import("../extension/index.ts");
 
   const handlers = {};

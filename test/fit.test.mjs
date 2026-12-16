@@ -12,7 +12,19 @@ import { initTheme } from "@earendil-works/pi-coding-agent";
 import { fingerprintProps } from "../extension/scoring.ts";
 import { foreignAnnounce, readLease, sleep } from "./harness.mjs";
 
-const serverId = (props) => `srv-${createHash("sha1").update(fingerprintProps(props)).digest("hex").slice(0, 10)}`;
+// the dual-homed mock runs on this host, its group anchors to this host's tailscale label and the server port
+const tsSelf = (() => {
+  try {
+    const st = JSON.parse(execSync("tailscale status --json", { encoding: "utf8" }));
+    return String(st?.Self?.HostName ?? st?.Self?.DNSName?.split(".")?.[0] ?? "").toLowerCase();
+  } catch {
+    return "";
+  }
+})();
+const serverId = (props, label = "", port = "") => {
+  const input = label ? `ts:${label}:${port}` : fingerprintProps(props);
+  return `srv-${createHash("sha1").update(input).digest("hex").slice(0, 10)}`;
+};
 
 const FILE = "/nix/store/aaa-box-a-model-iq3ks/Model-Alpha-IQ3KS-00001-of-00003.gguf";
 const base = { model_alias: "model-alpha", model_ftype: "IQ2_S - 2.5 bpw", total_slots: 1, bos_token: "<tool_call>", eos_token: "" };
@@ -211,7 +223,7 @@ async function main() {
     const okMsg = notes.slice(okFrom).join(" | ");
     assert.doesNotMatch(okMsg, /Unable to lease/, `the tailnet face of a locally reachable box is leasable: ${okMsg}`);
     const ann = await announce();
-    assert.equal(ann.leasing, `${serverId(PROPS_DUAL)}/alpha.m`, "and the claim lands on the one identity both addresses share");
+    assert.equal(ann.leasing, serverId(PROPS_DUAL, tsSelf, String(dual.port)) + "/alpha.m", "and the claim lands on the identity both faces of the box share");
     await commands.lease.handler("set_lease off", ctx);
 
     // a claim never follows a move onto a box this session cannot claim
@@ -225,7 +237,7 @@ async function main() {
       await commands.lease.handler("set_lease on", ctx);
       assert.match(notes.slice(armFrom).join(" | "), /now exclusively yours/, "armed through the LAN face");
       const heldKey = (await announce()).leasing;
-      assert.equal(heldKey, `${serverId(PROPS_DUAL)}/alpha.m`, "the claim is published for the dual-homed box");
+      assert.equal(heldKey, serverId(PROPS_DUAL, tsSelf, String(dual.port)) + "/alpha.m", "the claim is published for the identity both faces of the box share");
 
       // pi applies a built-in selection itself and then fires model_select, the path that
       // used to drag the claim along onto the VPN-only box

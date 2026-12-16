@@ -510,15 +510,16 @@ export default function (pi: ExtensionAPI) {
   // LIVE SERVER IDENTITY, decided from the servers and never from provider naming
   // one llama.cpp box is often listed twice in models.json, once by LAN address and once by tailnet address
   // GET /props fingerprints the GGUF path, slot count, context size, quant and vocab tokens, so one fingerprint means one process
-  // tailscale status gives the hostname per 100.x address, and two hostnames are two machines even on byte-identical models
+  // tailscale status gives a machine label per address, tailnet or proven LAN CurAddr, two labels are two machines even on byte-identical models
   // identical host and port is trivially the same server
-  // the identity id is the fingerprint hash, so every session computes the same id for a box from whichever address it reaches
+  // the identity id is the machine label hash when tailscale names the box and the fingerprint hash otherwise, so every session agrees on the id for a box
   // that makes a LAN lease block the tailnet entry too, while two boxes running identical GGUFs stay separate
   // an address we cannot fingerprint keeps its own provider name, fail-open, a duplicate beats a false merge
   let idByProvider = new Map<string, string>(); // provider -> server identity id
   let nameById = new Map<string, string>(); // identity -> display name, the most local member
   const fpByProvider = new Map<string, { fp: string | null; at: number }>();
-  const tsHostByIp = new Map<string, string>(); // 100.x address -> tailscale hostname
+  const tsHostByIp = new Map<string, string>(); // machine label by address, tailnet or proven LAN CurAddr
+  let tsCliOk = false; // the tailscale CLI answered this cycle, grouping tightens its contradiction guard when true
   let identityAt = 0;
 
   const identityOf = (provider: string) => idByProvider.get(provider) ?? provider;
@@ -686,11 +687,13 @@ export default function (pi: ExtensionAPI) {
 
   async function tailscaleHosts(): Promise<string[]> {
     const out: string[] = [];
+    tsCliOk = false;
     try {
       const { stdout } = await new Promise<{ stdout: string }>((resolveP, reject) => {
         execFile("tailscale", ["status", "--json"], { timeout: 2500 }, (err, so) => (err ? reject(err) : resolveP({ stdout: so })));
       });
       const st = JSON.parse(stdout);
+      tsCliOk = true; // a fresh answer, identity grouping may tighten its contradiction guard
       // hostname per tailnet address, the identity contradiction guard
       // two different hostnames are two machines even if a later probe shows byte-identical model config
       const note = (name: string | undefined, ips: string[] | undefined) => {
@@ -702,8 +705,16 @@ export default function (pi: ExtensionAPI) {
       };
       note(st?.Self?.HostName ?? st?.Self?.DNSName?.split(".")?.[0], st?.Self?.TailscaleIPs);
       for (const peer of Object.values(st?.Peer ?? {}) as any[]) {
-        if (peer?.Online === false) continue;
-        note(peer?.HostName ?? peer?.DNSName?.split(".")?.[0], peer?.TailscaleIPs);
+        const name = peer?.HostName ?? peer?.DNSName?.split(".")?.[0];
+        if (peer?.Online === false) {
+          // an asleep box keeps its label in the guard map, its addresses stay out of the poll list
+          for (const ip of peer?.TailscaleIPs ?? []) if (isTsIp(ip) && name) tsHostByIp.set(ip, String(name).toLowerCase());
+          continue;
+        }
+        note(name, peer?.TailscaleIPs);
+        // a direct LAN CurAddr proves which machine a 192.168.x entry is, the label is set only so the proof survives a relay fallback
+        const cur = typeof peer?.CurAddr === "string" ? peer.CurAddr.replace(/:[0-9]+$/, "") : "";
+        if (cur && name && hostKind(cur) === "lan") tsHostByIp.set(cur, String(name).toLowerCase());
       }
     } catch {
       /* tailscale CLI missing or down, fall back below */
@@ -927,10 +938,11 @@ export default function (pi: ExtensionAPI) {
       kind: r.kind,
       fp: fpByProvider.get(r.provider)?.fp ?? null,
       tsHost: tsHostByIp.get(safeHost(r.baseUrl)) ?? null,
+      host: safeHost(r.baseUrl),
       hostPort: urlHostPort(r.baseUrl),
     }));
 
-    const group = groupProviders(entries); // provider -> representative provider
+    const group = groupProviders(entries, { strict: tsCliOk }); // provider -> representative provider
     const members = new Map<string, ServerIdentityInput[]>();
     for (const e of entries) {
       const rep = group.get(e.provider) ?? e.provider;
@@ -939,17 +951,47 @@ export default function (pi: ExtensionAPI) {
       members.set(rep, list);
     }
 
+    const groups = [...members.entries()].map(([rep, list]) => {
+      const fpOf = list.map((m) => fpByProvider.get(m.provider)?.fp).find((f): f is string => typeof f === "string") ?? null;
+      const label = list.map((m) => m.tsHost).find((t): t is string => typeof t === "string" && t.length > 0) ?? null;
+      const repHostPort = list.find((m) => m.provider === rep)?.hostPort ?? "";
+      // the machine label anchors the id when tailscale names the box, the content hash when it does not,
+      // every session computes the same id for a process whichever address its models.json reaches
+      // so a lease taken over LAN blocks the tailnet entry too, while two byte-identical boxes stay distinct
+      const port = repHostPort.slice(repHostPort.lastIndexOf(":") + 1);
+      const labelKey = `ts:${label}:${port}`;
+      const base = label
+        ? `srv-${createHash("sha1").update(labelKey).digest("hex").slice(0, 10)}`
+        : fpOf
+          ? `srv-${createHash("sha1").update(fpOf).digest("hex").slice(0, 10)}`
+          : rep;
+      return { rep, list, id: base, hostPort: repHostPort };
+    });
+    // identical configs on two hosts still compute one fingerprint hash, a deterministic suffix by
+    // representative address keeps their lease keys distinct, every session sorts the same way
+    const idCounts = new Map<string, number>();
+    for (const g of groups) idCounts.set(g.id, (idCounts.get(g.id) ?? 0) + 1);
+    const seenId = new Set<string>();
+    const byHostPort = (a: (typeof groups)[number], b: (typeof groups)[number]) => {
+      if (a.hostPort !== b.hostPort) return a.hostPort < b.hostPort ? -1 : 1;
+      if (a.rep !== b.rep) return a.rep < b.rep ? -1 : 1;
+      return 0;
+    };
+    const sorted = [...groups].sort(byHostPort);
+    for (const g of sorted) {
+      if ((idCounts.get(g.id) ?? 0) < 2) continue;
+      if (!seenId.has(g.id)) {
+        seenId.add(g.id);
+        continue;
+      }
+      g.id = `${g.id}-${createHash("sha1").update(g.hostPort).digest("hex").slice(0, 8)}`;
+    }
     const nextId = new Map<string, string>();
     const nextName = new Map<string, string>();
-    for (const [rep, list] of members) {
-      const fpOf = list.map((m) => fpByProvider.get(m.provider)?.fp).find((f): f is string => typeof f === "string") ?? null;
-      // content hash identity, every session computes the same id for a box whichever address its models.json reaches
-      // so a lease taken over LAN blocks the tailnet entry too, while two boxes running byte-identical GGUFs stay distinct
-      const id = fpOf ? `srv-${createHash("sha1").update(fpOf).digest("hex").slice(0, 10)}` : rep;
-      nextName.set(id, rep);
-      for (const m of list) nextId.set(m.provider, id);
+    for (const g of groups) {
+      nextName.set(g.id, g.rep);
+      for (const m of g.list) nextId.set(m.provider, g.id);
     }
-
     // measured state and our own claim survive a regroup
     // the previous key is a recorded identity or the bare provider name while unfingerprinted, so the move to a content hash migrates slots, throughput samples and leases cleanly
     const fold = new Map<string, string>();

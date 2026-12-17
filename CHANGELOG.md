@@ -4,6 +4,13 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.6.3] - 2026-12-17
+
+### Bug fixes
+
+- bounded settle fallback so a lost answer cannot hang a child run
+- raise and extract the child rpc line cap so whole-conversation answers are not dropped
+
 ## [0.6.2] - 2026-12-16
 
 ### Bug fixes

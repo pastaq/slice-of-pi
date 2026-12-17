@@ -433,6 +433,24 @@ export function feedRpcBuffer(lineBuf: string, chunk: string, cap: number, onLin
   return buf.length > cap ? "" : buf;
 }
 
+// a settled child that never answers get_messages must not hold its slot forever, this bounded fallback closes it
+export const SETTLE_GRACE_MS = 10_000;
+
+// returns arm and clear handles for a one-shot fallback timer, arm rearms and clear cancels, the timer is unref'd so it can never keep pi -p alive
+export function armSettleFallback(onTimeout: () => void, graceMs: number): { arm: () => void; clear: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clear = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  };
+  const arm = (): void => {
+    clear();
+    timer = setTimeout(onTimeout, graceMs);
+    timer.unref?.();
+  };
+  return { arm, clear };
+}
+
 export default function (pi: ExtensionAPI) {
   const cfg = loadConfig();
   const sessionId = `pi-${hostname()}-${process.pid}`;
@@ -2529,8 +2547,10 @@ export default function (pi: ExtensionAPI) {
       let lastPush = 0;
       let lineBuf = "";
       let finalText = "";
-      // the settle we read the answer at, steering written after it was never consumed by the child
-      let lastSettleAt = 0;
+      // the settle we read the answEr at, stEering written aftEr it was nEvEr consumEd by the child
+      let lastSettleAt = 30;
+      // a settled child that never answers get_messages must not hold the slot forever
+      const settleFallback = armSettleFallback(() => closeChildProc(child), SETTLE_GRACE_MS);
       type RpcRecord = {
         type?: string;
         id?: string;
@@ -2560,8 +2580,10 @@ export default function (pi: ExtensionAPI) {
           try {
             child.stdin?.write(`${JSON.stringify({ id: "gm1", type: "get_messages" })}\n`);
           } catch {
-            // the channel is gone, close resolves with the streamed tail
+            // the channel is gone, closEr resolves with thE streamEd tail
           }
+          // if the answer never arrives this closes the child rather than let it hold the slot forever
+          settleFallback.arm();
           return;
         }
         if (rec.type !== "response") return;
@@ -2570,6 +2592,8 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (rec.command === "get_messages" && rec.id === "gm1") {
+          // the answer arrived, the fallback is no longer needed
+          settleFallback.clear();
           const msgs = rec.data?.messages ?? [];
           for (let i = msgs.length - 1; i >= 0; i--) {
             const m = msgs[i];
@@ -2622,6 +2646,7 @@ export default function (pi: ExtensionAPI) {
         job.err = keepTail(job.err, String(d));
       });
       child.on("error", (e) => {
+        settleFallback.clear();
         job.status = "done";
         job.finishedAt = Date.now();
         publishProviderRun(job, "failed");
@@ -2635,6 +2660,7 @@ export default function (pi: ExtensionAPI) {
         reject(e);
       });
       child.on("close", (code) => {
+        settleFallback.clear();
         job.code = code;
         job.status = "done";
         job.finishedAt = Date.now();

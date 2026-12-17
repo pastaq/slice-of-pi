@@ -4,7 +4,8 @@
 // left the job running forever with no answer and no close
 // run with node --experimental-strip-types test/childrpc.test.mjs
 import assert from "node:assert/strict";
-import { feedRpcBuffer, RPC_LINE_CAP } from "../extension/index.ts";
+import { feedRpcBuffer, RPC_LINE_CAP, armSettleFallback } from "../extension/index.ts";
+import { sleep } from "./harness.mjs";
 
 // collect every complete line the buffer hands over
 function collect() {
@@ -66,5 +67,36 @@ assert.ok(RPC_LINE_CAP > bigRecord.length, "the cap leaves room for a whole-conv
   assert.deepEqual(lines, []);
   assert.equal(buf, "", "the over-cap partial is dropped");
 }
+
+// the settle fallback fires once after the grace period, clear cancels it, and re-arm clears the previous timer
+await (async () => {
+  let fired = 0;
+  const fb = armSettleFallback(() => {
+    fired++;
+  }, 40);
+  fb.arm();
+  assert.equal(fired, 0, "not fired before the grace period");
+  await sleep(80);
+  assert.equal(fired, 1, "fired once after the grace period");
+
+  let cleared = 0;
+  const fb2 = armSettleFallback(() => {
+    cleared++;
+  }, 40);
+  fb2.arm();
+  fb2.clear();
+  await sleep(80);
+  assert.equal(cleared, 0, "a cleared fallback never fires");
+
+  let reArmed = 0;
+  const fb3 = armSettleFallback(() => {
+    reArmed++;
+  }, 50);
+  fb3.arm();
+  await sleep(20);
+  fb3.arm(); // re-arm clears the first timer, so only the second one fires
+  await sleep(80);
+  assert.equal(reArmed, 1, "re-arm cleared the first timer and fired once");
+})();
 
 console.log("childrpc: ok");

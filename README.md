@@ -128,6 +128,25 @@ before anything is compacted, idle always beats busy, and compaction runs only w
 fill more than 80 percent of that window. With no free box the session parks, your prompts are held with a
 note, slash commands still pass, and it moves as soon as a slot frees.
 
+### Tattletale
+
+Every poll cycle the plugin checks each fleet server for activity it cannot attribute to a slice-of-pi
+session. A session announces the model it is using through `GET /lease`, so tokens moving on a server no
+session claims means a client is running without the plugin, a script or someone's own terminal pointed at
+the port. The session gets one warning per episode naming the box and port, the state stays visible in
+`/lease status` and `fleet_status`, and the notice re-arms once the server goes quiet or its activity
+becomes attributable again.
+
+The server carries no record of who its clients are over HTTP, so the notice cannot name the client. Run a
+socket check on the named box while the request is in flight to see it, then map the address with
+`tailscale status` on that box:
+
+```bash
+ssh <you>@<box> "ss -tn state established '( sport = :8080 )'"
+```
+
+`"tattletale": false` in the config file silences the feature.
+
 ### Runners
 
 The runner is the subagent system children go through. Currently supported:

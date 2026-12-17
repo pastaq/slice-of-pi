@@ -671,6 +671,15 @@ export function saneName(v: unknown): string {
   return s;
 }
 
+// a fleet server is serving a client that is not slice-of-pi when it shows activity
+// (a busy slot or a grown token counter) and no known session owns it. Owners are lease
+// keys or active keys in the shape <identity>/<model id>, or a bare identity id.
+export function foreignActivity(serverId: string, busy: boolean, grew: boolean, owners: string[]): boolean {
+  if (!busy && !grew) return false;
+  const prefix = `${serverId}/`;
+  return !owners.some((k) => k === serverId || k.startsWith(prefix));
+}
+
 // the human queue prints how much is waiting, running and finished
 // the counts come from the entries themselves, since a bounded wait can free a slot while its child lives on
 export function queueCounts(items: { status: string }[]): { waiting: number; running: number; ended: number } {

@@ -24,6 +24,7 @@ import {
   classifyTaskText,
   dedupeFleet as dedupeFleetPure,
   fingerprintProps,
+  foreignActivity,
   groupProviders,
   hostKind,
   isSelfRecord,
@@ -241,6 +242,8 @@ interface PeerSession {
   // a peer host is read for self-detection only, it never reaches a notice
   hostname: string;
   model: string;
+  // the server the holder is generating against right now, null when idle, so a peer can attribute busy samples
+  active?: string | null;
   modelName?: string | null; // the holder's own name for that model
   leasing: string | null; // model key this session exclusively claims
   leasingFp?: string | null; // live /props fingerprint of the claimed server
@@ -340,6 +343,7 @@ export function loadConfig(): {
   childShortcut: string;
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
+  tattletale: boolean;
 } {
   let cfg: Record<string, unknown> = {};
   for (const file of [`${PKG_ID}.json`]) {
@@ -375,6 +379,8 @@ export function loadConfig(): {
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:
       cfg.allowTailnetLeases === true || ["1", "true", "yes"].includes(String(envOf("ALLOW_TAILNET_LEASE") ?? "").toLowerCase()),
+    // tattles about clients hitting fleet servers without slice-of-pi, on unless the config says false
+    tattletale: cfg.tattletale !== false,
   };
 }
 
@@ -631,6 +637,9 @@ export default function (pi: ExtensionAPI) {
   const slots = new Map<string, SlotView>();
   const metrics = new Map<string, { toks: number; at: number; busy: number; tps: number | null }>();
   const prefillSamples = new Map<string, { idTask: unknown; proc: number; at: number; tps: number | null }>();
+  // tattletale, servers seen serving a client without slice-of-pi and the token counter each last showed
+  const tattled = new Map<string, number>();
+  const tattleToks = new Map<string, number>();
 
   // OUR ENDPOINT
 
@@ -645,6 +654,8 @@ export default function (pi: ExtensionAPI) {
       pid: process.pid,
       hostname: hostname(),
       model: c?.model ? modelKey(c.model) : "",
+      // the server we are generating against right now, so a peer never mistakes our turn for a foreign client
+      active: ourTurnActive() && c?.model && isFleetHost(c.model.baseUrl) ? modelKey(c.model) : null,
       // what we call our own model, so peers can name it when their fleet view of this server differs from ours
       modelName: c?.model?.provider && c?.model?.id ? `${c.model.provider}/${c.model.id}` : null,
       // an idle-released claim is published as no claim, the box is free until this session uses it again
@@ -814,6 +825,7 @@ export default function (pi: ExtensionAPI) {
           hostname: String(j.hostname ?? ""),
           modelName: holderModel,
           model: peerKey(str(j.model), holderModel) ?? "",
+          active: str(j.active),
           leasing: peerKey(str(j.leasing), holderLease),
           leasingFp: str(j.leasingFp),
           leasingName: holderLease,
@@ -886,6 +898,45 @@ export default function (pi: ExtensionAPI) {
       else if (rec.lastSeen < now - PEER_STALE_MS) peers.delete(id);
     }
     for (const [id, rec] of fresh) if (!peers.has(id)) peers.set(id, rec);
+  }
+
+  // TATTLETALE
+  // every session key we can attribute activity to, ours, our children's, and every peer's claim or in-flight model
+  function knownOwnerKeys(): string[] {
+    const keys: string[] = [];
+    const m = ctxRef?.model;
+    if (ourTurnActive() && m && isFleetHost(m.baseUrl)) keys.push(modelKey(m));
+    for (const k of childKeys.values()) keys.push(k);
+    for (const r of peers.values()) {
+      if (r.leasing) keys.push(r.leasing);
+      if (r.active) keys.push(r.active);
+    }
+    return keys;
+  }
+
+  // a fleet server serving a client that is not slice-of-pi gets one notice per episode,
+  // re-armed once the server goes quiet or its activity becomes attributable again
+  function checkTattle(): void {
+    if (!cfg.tattletale || !ctxRef) return;
+    const owners = knownOwnerKeys();
+    for (const [id, s] of slots) {
+      if (s.state !== "idle" && s.state !== "busy") {
+        tattled.delete(id);
+        tattleToks.delete(id);
+        continue;
+      }
+      const toks = metrics.get(id)?.toks;
+      const prevToks = tattleToks.get(id);
+      if (toks !== undefined) tattleToks.set(id, toks);
+      const grew = prevToks !== undefined && toks !== undefined && toks > prevToks;
+      if (!foreignActivity(id, (s.busy ?? 0) > 0, grew, owners)) {
+        tattled.delete(id);
+        continue;
+      }
+      if (tattled.has(id)) continue;
+      tattled.set(id, Date.now());
+      safeNotify(ctxRef, `slice-of-pi: ${tattleLabel(id)} is serving a client without slice-of-pi`, "warning");
+    }
   }
 
   // IDENTITY REFRESH, fingerprint every fleet address with live GET /props and recompute which entries are one server
@@ -1378,6 +1429,19 @@ export default function (pi: ExtensionAPI) {
     return nameById.get(srv) ?? srv;
   }
 
+  // tattle targets carry the polled port so the socket check on that box is copy-paste ready
+  function tattleLabel(key: string): string {
+    const url = slots.get(key)?.url ?? "";
+    let port = "";
+    try {
+      const u = new URL(url);
+      port = u.port || (u.protocol === "https:" ? "443" : "80");
+    } catch {
+      // an unusable url still tattles, the box name alone is enough
+    }
+    return port ? `${boxNameOf(key)}:${port}` : boxNameOf(key);
+  }
+
   // One lease reading for every surface, so a flag and a claim cannot disagree.
   // off is the flag itself, none means armed with no box here that may be held, and
   // holding carries when an unused box goes back to the fleet.
@@ -1608,6 +1672,7 @@ export default function (pi: ExtensionAPI) {
         checkLeaseIdle(); // an unused lease gives the box back, using it again takes it back
         checkEviction(); // a claim may have appeared on the model we are using
         checkPark(); // a parked session retries for a landing spot without touching its context
+        checkTattle(); // a server serving a client without slice-of-pi gets one notice per episode
         pumpQueue(); // queued human work starts itself the moment a slot is free
         // a box coming back is the only event that changes the ranking on its own, so re-rank and say so
         if (back.length) await refreshRank(`${back.join(", ")} came back online`);
@@ -3065,6 +3130,7 @@ export default function (pi: ExtensionAPI) {
       // an idle-released peer claim is not a claim, that slot is free
       const claims = [...peers.values()].filter((r) => claimOf(r));
       lines.push(claims.length ? `claimed by others: ${claims.map((r) => `${displayClaim(r)} \u00b7 ${peerTag(r)}`).join(", ")}` : "claimed by others: none");
+      if (tattled.size) lines.push(`tattletale: ${[...tattled.keys()].map(tattleLabel).join(", ")} serving a client without slice-of-pi`);
       lines.push(cfg.fleetKey ? "claims are signed with the fleet key" : "claims are unsigned, set fleetKey so a stranger cannot move us");
       let claimLine = "";
       if (!leasingEnabled || !heldKey) claimLine = `this session claims nothing (model ${ctx.model ? displayKey(modelKey(ctx.model)) : "?"})`;
@@ -4045,6 +4111,9 @@ export default function (pi: ExtensionAPI) {
         `${leaseText()}${heldKey ? ` — ${claim}` : ""}`,
         `auto-release: ${autoRelease ? `on · ${minsOf(leaseIdleMs)} idle` : "off"}`,
         `queue: ${queueLine()}`,
+        ...(tattled.size
+          ? [`tattletale: ${[...tattled.keys()].map((k) => tattleLabel(k)).join(", ")} serving a client without slice-of-pi`]
+          : []),
         `${subagentText()} — ${subagentWhy()}`,
         ...(parked
           ? [

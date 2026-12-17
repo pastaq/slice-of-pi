@@ -152,7 +152,7 @@ cannot be unstored, only rewritten.
 
 ## Wire contract
 
-`GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `model`, `modelName`, `leasing`,
+`GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `model`, `modelName`, `active`, `leasing`,
 `leasingFp`, `leasingName`, `leaseActiveAt`, `leaseIdleMs`, `leaseExpired`, `claimSig`,
 `subagents`, `childSids`, `ts` and
 `port`.
@@ -187,7 +187,7 @@ cannot be unstored, only rewritten.
   `/lease subagent_provider` writes `subagentProvider` back to that file read-modify-write, other keys
   untouched, and an env value beats it. A config number that is not a number falls back to its
   default rather than reaching a timer or a lease, and a `childShortcut` that is not a chord pi can name falls
-  back to `alt+s` rather than binding nothing. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
+  back to `alt+s` rather than binding nothing. `tattletale: false` silences the notice about clients hitting fleet servers without slice-of-pi. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
   test uses to watch a bounded wait release.
 - Read-only live checks are always allowed. `curl http://127.0.0.1:8790/lease` returns this session's own
   announce record, ports `8790` and up hold the other sessions on the host, and `fleet_status` shows the fleet

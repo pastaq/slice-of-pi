@@ -6,6 +6,7 @@ import {
   classifyTaskText,
   dedupeFleet,
   fingerprintProps,
+  foreignActivity,
   groupProviders,
   KIND_RANK,
   localityScore,
@@ -382,5 +383,13 @@ const ROOMY_TAILNET = { ...CRAMPED_LAN, key: "srv-huge/m", provider: "far1", lab
 const fitPick = rankForFit([CRAMPED_LAN, ROOMY_TAILNET])[0];
 assert.equal(fitPick.label, "far1/alpha", `the roomier box wins the fit even from further away (got ${fitPick.label})`);
 assert.ok(ROOMY_TAILNET.nCtx / CRAMPED_LAN.nCtx >= 8, "sanity: the example really is 8x the window");
+
+// tattletale attribution, a busy or token-growing server no known session owns is a foreign client
+assert.equal(foreignActivity("srv-a", true, false, []), true, "busy with no owners is foreign");
+assert.equal(foreignActivity("srv-a", true, false, ["srv-a/m"]), false, "a lease key on the server attributes it");
+assert.equal(foreignActivity("srv-a", false, true, ["srv-b/m"]), true, "token growth on an unowned server is foreign");
+assert.equal(foreignActivity("srv-a", false, true, ["srv-a/m"]), false, "and our own active key attributes it");
+assert.equal(foreignActivity("srv-a", false, false, []), false, "a quiet server never tattles");
+assert.equal(foreignActivity("srv-a", true, false, ["srv-ab/m"]), true, "a sibling identity is not an owner");
 
 console.log("score.test.mjs: all assertions passed");

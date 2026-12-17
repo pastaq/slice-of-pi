@@ -418,6 +418,21 @@ function slotsUrl(baseUrl: string): string {
   return `${root}/slots`;
 }
 
+// a child answers get_messages with its whole conversation on one rpc line, the cap only bounds a stream that never ends
+export const RPC_LINE_CAP = 16 * 1024 * 1024;
+
+// feed one stdout chunk through the line buffer, hand every complete line to onLine, a partial line past the cap is dropped
+export function feedRpcBuffer(lineBuf: string, chunk: string, cap: number, onLine: (line: string) => void): string {
+  let buf = lineBuf + chunk;
+  let nl = buf.indexOf("\n");
+  while (nl >= 0) {
+    onLine(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\n");
+  }
+  return buf.length > cap ? "" : buf;
+}
+
 export default function (pi: ExtensionAPI) {
   const cfg = loadConfig();
   const sessionId = `pi-${hostname()}-${process.pid}`;
@@ -2583,14 +2598,7 @@ export default function (pi: ExtensionAPI) {
         }
       };
       child.stdout?.on("data", (d) => {
-        lineBuf += String(d);
-        let nl = lineBuf.indexOf("\n");
-        while (nl >= 0) {
-          handleRpcLine(lineBuf.slice(0, nl));
-          lineBuf = lineBuf.slice(nl + 1);
-          nl = lineBuf.indexOf("\n");
-        }
-        if (lineBuf.length > 65_536) lineBuf = "";
+        lineBuf = feedRpcBuffer(lineBuf, String(d), RPC_LINE_CAP, handleRpcLine);
         const now = Date.now();
         if (onUpdate && now - lastPush > 2000) {
           lastPush = now;

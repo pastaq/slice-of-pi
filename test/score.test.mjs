@@ -7,6 +7,7 @@ import {
   dedupeFleet,
   fingerprintProps,
   foreignActivity,
+  graceKeys,
   tattleStep,
   groupProviders,
   KIND_RANK,
@@ -399,5 +400,12 @@ assert.equal(tattleStep(true, false, false), "arm", "the first foreign observati
 assert.equal(tattleStep(false, true, false), "clear", "one quiet poll disarms a pending server");
 assert.equal(tattleStep(true, true, false), "notify", "a second consecutive observation notifies");
 assert.equal(tattleStep(true, true, true), "hold", "a confirmed episode stays quiet");
+
+// the request a session leaves behind keeps running after that session ends and stops publishing keys, so
+// the last keys it showed keep owning the server while it reads busy and release the moment it reads quiet
+const graced = new Map([["srv-a/m", 1000], ["srv-b/m", 1000], ["srv-c/m", 500]]);
+assert.deepEqual(graceKeys(graced, (id) => id !== "srv-b", 2_000, 10_000), ["srv-a/m", "srv-c/m"], "a busy server keeps a vanished session's key, a quiet one releases it");
+assert.equal(graced.has("srv-b/m"), false, "a quiet server's grace key leaves the map");
+assert.deepEqual(graceKeys(graced, () => true, 2_000, 1_000), ["srv-a/m"], "the cap expires an old key even while its server stays busy");
 
 console.log("score.test.mjs: all assertions passed");

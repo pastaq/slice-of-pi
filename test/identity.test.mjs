@@ -118,7 +118,11 @@ const sent = [];
     appendEntry: () => {},
     sendMessage: (m) => sent.push(m),
     setModel: async (m) => {
+      // real pi fires model_select on every setModel, including the programmatic moves the plugin makes
+      // under reverting, so the mock fires it too and a reverting switch is exercised as it happens live
+      const previousModel = ctx.model;
       ctx.model = m;
+      for (const fn of handlers["model_select"] ?? []) await fn({ model: m, previousModel }, ctx);
     },
     exec: async () => ({ code: 1, stdout: "", stderr: "" }),
   };
@@ -226,6 +230,33 @@ const sent = [];
   assert.equal((await readLease(announcePort)).draining, null, "draining ends once the server reads idle");
   ctx.model = models[1];
   for (const fn of handlers["agent_settled"] ?? []) await fn({ aborted: false }, ctx);
+  // every move away from a fleet server drains its key, no turn flag or busy sample is required, since a
+  // request can start and finish between polls and the flag can already be down when the event lands
+  c.state.busy = true;
+  await sleep(1300); // one poll must see that slot busy before the switch is judged
+  for (const fn of handlers["model_select"] ?? []) await fn({ model: models[0], previousModel: models[2] }, ctx);
+  assert.ok((await readLease(announcePort)).draining, "a busy old server is attributed after a switch with no turn in flight");
+  ctx.model = models[0];
+  c.state.busy = false;
+  for (const fn of handlers["model_select"] ?? []) await fn({ model: models[1], previousModel: models[0] }, ctx);
+  ctx.model = models[1];
+  await sleep(1600); // one poll sees the old server idle
+  assert.equal((await readLease(announcePort)).draining, null, "and that attribution ends once the server reads idle");
+  // the live capture showed the miss: a named /models move runs under reverting, and attribution is not a
+  // lease action, so the switch it makes must still drain the busy server it leaves behind
+  // lan_box and lan_box_vpn are one identity and the poll takes the first answering address, so the whole
+  // server must read busy for our current key's slot to show it
+  a.state.busy = true;
+  b.state.busy = true;
+  await sleep(1300); // one poll sees that slot busy before the reverting move
+  await commands.models.handler("other_box/alpha.m", ctx); // sets reverting, then setModel fires model_select
+  const revRec = await readLease(announcePort);
+  assert.ok(revRec.draining, "a switch made under reverting still attributes the busy server it leaves");
+  a.state.busy = false;
+  b.state.busy = false;
+  await sleep(1600); // one poll sees the old server idle
+  assert.equal((await readLease(announcePort)).draining, null, "and that attribution ends once the server reads idle");
+  ctx.model = models[1];
   // own-slot dispatch while a lease is held
   // the child runs on the server this session is talking on, so our announcement must show that child
   // or a peer would read our own subagent as a competing holder of the key we lease

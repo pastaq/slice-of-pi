@@ -680,6 +680,21 @@ export function foreignActivity(serverId: string, busy: boolean, grew: boolean, 
   return !owners.some((k) => k === serverId || k.startsWith(prefix));
 }
 
+// a session stops publishing its keys the moment it ends while its own request keeps running on the server,
+// so the last keys each session showed stay owners while that server still reads busy, under a bounded cap
+export function graceKeys(seen: Map<string, number>, busyOf: (serverId: string) => boolean, now: number, capMs: number): string[] {
+  const live: string[] = [];
+  for (const [key, at] of seen) {
+    const server = key.split("/")[0];
+    if (now - at > capMs || !busyOf(server)) {
+      seen.delete(key);
+      continue;
+    }
+    live.push(key);
+  }
+  return live;
+}
+
 // one observation can be a tail of our own request that just finished, so the notice waits
 // for a second consecutive one, a single short foreign request between polls is missed by design
 export function tattleStep(foreign: boolean, pending: boolean, confirmed: boolean): "clear" | "hold" | "notify" | "arm" {

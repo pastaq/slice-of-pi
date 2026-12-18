@@ -25,6 +25,7 @@ import {
   dedupeFleet as dedupeFleetPure,
   fingerprintProps,
   foreignActivity,
+  graceKeys,
   groupProviders,
   hostKind,
   isSelfRecord,
@@ -234,6 +235,7 @@ const SLOTS_TIMEOUT_MS = 3000;
 const DISCOVER_CACHE_MS = 60_000;
 const IDENTITY_REFRESH_MS = 60_000; // re-fingerprint fleet /props this often
 const PEER_STALE_MS = 15_000;
+const FOREIGN_GRACE_MS = 120_000; // how long a vanished session's last keys keep owning a busy server
 
 interface PeerSession {
   ip: string;
@@ -651,6 +653,9 @@ export default function (pi: ExtensionAPI) {
   const tattleToks = new Map<string, number>();
   // servers seen foreign once but not yet twice, a notice waits for the second consecutive observation
   const tattlePending = new Set<string>();
+  // the keys every session last published, kept while their server still reads busy so the request a
+  // session leaves behind when it ends is still attributed to it
+  const lastSeenKeys = new Map<string, number>();
 
   // OUR ENDPOINT
 
@@ -917,15 +922,22 @@ export default function (pi: ExtensionAPI) {
   // children's, and every peer claim, in-flight model or draining server
   function knownOwnerKeys(): string[] {
     const keys: string[] = [];
+    const stamp = (k: string | null | undefined): void => {
+      if (!k) return;
+      keys.push(k);
+      lastSeenKeys.set(k, Date.now());
+    };
     const m = ctxRef?.model;
-    if (ourTurnActive() && m && isFleetHost(m.baseUrl)) keys.push(modelKey(m));
-    if (drainKey) keys.push(drainKey);
-    for (const k of childKeys.values()) keys.push(k);
+    if (ourTurnActive() && m && isFleetHost(m.baseUrl)) stamp(modelKey(m));
+    stamp(drainKey);
+    for (const k of childKeys.values()) stamp(k);
     for (const r of peers.values()) {
-      if (r.leasing) keys.push(r.leasing);
-      if (r.active) keys.push(r.active);
-      if (r.draining) keys.push(r.draining);
+      stamp(r.leasing);
+      stamp(r.active);
+      stamp(r.draining);
     }
+    const busyOf = (id: string): boolean => (slots.get(id)?.busy ?? 0) > 0;
+    keys.push(...graceKeys(lastSeenKeys, busyOf, Date.now(), FOREIGN_GRACE_MS));
     return keys;
   }
 
@@ -4562,10 +4574,12 @@ ${r.text}`,
       await bounce(event.model, (event as { previousModel?: typeof event.model }).previousModel);
       return;
     }
-    // a switch does not cancel an in-flight request, the old server keeps generating, so its key stays
-    // attributed to us until that server goes quiet, see drainKey
+    // a switch does not cancel an in-flight request, the old server keeps generating whoever asked for the
+    // move, so its key stays attributed to us until that server reads quiet, see drainKey. The live capture
+    // proved the miss: our own picker and take paths run under reverting, and gating drain on it leaked the
+    // orphan, while a turn flag or a busy sample misses requests that start and finish between polls
     const prev = (event as { previousModel?: typeof event.model }).previousModel;
-    if (!reverting && agentActive && prev && isFleetHost(prev.baseUrl)) {
+    if (prev && isFleetHost(prev.baseUrl)) {
       const prevKey = modelKey(prev);
       if (prevKey !== key) {
         drainKey = prevKey;

@@ -324,6 +324,10 @@ const sent = [];
   assert.ok(Number(during.subagents) >= 1, `announcement reports the running child (subagents=${during.subagents})`);
   assert.ok(Array.isArray(during.childSids) && during.childSids.length >= 1, `child session id published so peers attribute its work to us, got ${JSON.stringify(during.childSids)}`);
   assert.match(during.childSids[0], /^pi-.*-child-/, "child id carries our lineage (own session id + child marker)");
+  assert.ok(
+    Array.isArray(during.childKeys) && during.childKeys.length >= 1 && during.childKeys.every((k) => k.endsWith("/alpha.m")),
+    `child model keys published so the box they work on attributes their traffic, got ${JSON.stringify(during.childKeys)}`,
+  );
   const followUpAt = sent.length + 1;
   const followDeadline = Date.now() + 20000;
   while (sent.length < followUpAt && Date.now() < followDeadline) await sleep(400);
@@ -335,6 +339,7 @@ const sent = [];
   const after = await readLease(announcePort);
   assert.equal(Number(after.subagents), 0, "child count released when the child exits");
   assert.deepEqual(after.childSids ?? [], [], "no stale child ids left published");
+  assert.deepEqual(after.childKeys ?? [], [], "no stale child keys left published");
   // the ownslot alias is gone, subagents is the only spelling, and a stale alias must not silently work
   const aliasFrom = notes.length; // snapshot, do not clear, earlier notes are asserted later
   const beforeAlias = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);

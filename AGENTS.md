@@ -154,10 +154,11 @@ cannot be unstored, only rewritten.
 
 `GET /lease` publishes `sessionId`, `v`, `pid`, `hostname`, `model`, `modelName`, `active`, `draining`,
 `leasing`, `leasingFp`, `leasingName`, `leaseActiveAt`, `leaseIdleMs`, `leaseExpired`, `claimSig`,
-`subagents`, `childSids`, `ts` and
+`subagents`, `childSids`, `childKeys`, `ts` and
 `port`.
 
 - `draining` names the server an in-flight request outlived after a model switch, peers attribute it until the server reads idle.
+- `childKeys` are the model keys this session's subagents generate against, so a peer attributes their traffic to the holder instead of tattling on it.
 - Adding a field is minor, readers ignore what they do not know.
 - Changing a field's meaning or the content-hash lease key derivation is major, since a peer that cannot resolve
   a key stops blocking that slot.

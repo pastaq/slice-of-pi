@@ -254,6 +254,7 @@ interface PeerSession {
   leasingFp?: string | null; // live /props fingerprint of the claimed server
   leasingName?: string | null; // how the claiming session names that server, display fallback
   childSids?: string[]; // subagent sessions this session spawned
+  childKeys?: string[]; // model keys those children generate against, so peers attribute their traffic
   // published idle-release policy, peers judge the claim themselves because an idle session runs no turn that could flip a flag
   leaseActiveAt?: number | null; // epoch ms of the holder's last real use of the box, on the holder clock
   leaseIdleMs?: number | null; // idle window the holder declared, null means holds until released
@@ -692,6 +693,8 @@ export default function (pi: ExtensionAPI) {
       subagents: childKeys.size,
       // our children claim nothing, but a peer that sees one must know it is ours and not a rival holder
       childSids: [...childKeys.keys()],
+      // and the keys they generate against, so the box they work on never mistakes them for a foreign client
+      childKeys: [...childKeys.values()],
       ts: nowIso,
       port: myPort ?? cfg.portBase,
     };
@@ -849,6 +852,7 @@ export default function (pi: ExtensionAPI) {
           leasingFp: str(j.leasingFp),
           leasingName: holderLease,
           childSids: Array.isArray(j.childSids) ? j.childSids.map(String) : [],
+          childKeys: Array.isArray(j.childKeys) ? j.childKeys.map((k) => canonKey(String(k))) : [],
           leaseActiveAt: num(j.leaseActiveAt),
           leaseIdleMs: num(j.leaseIdleMs),
           leaseExpired: j.leaseExpired === true,
@@ -935,6 +939,8 @@ export default function (pi: ExtensionAPI) {
       stamp(r.leasing);
       stamp(r.active);
       stamp(r.draining);
+      // a peer's children are that peer's traffic, attributed the same unsigned way as its active model
+      for (const k of r.childKeys ?? []) stamp(k);
     }
     const busyOf = (id: string): boolean => (slots.get(id)?.busy ?? 0) > 0;
     keys.push(...graceKeys(lastSeenKeys, busyOf, Date.now(), FOREIGN_GRACE_MS));

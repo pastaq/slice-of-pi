@@ -210,6 +210,22 @@ const sent = [];
   await sleep(1300);
   const settled = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
   assert.match(settled.content[0].text, /busy 1\/1 \u2014 ours only while this session is generating/, "once settled, a busy own slot is excluded again");
+  // a model switch does not cancel an in-flight request, the old server keeps generating, so the key
+  // we leave behind is published as draining and stays attributed until that server goes quiet
+  for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx);
+  for (const fn of handlers["model_select"] ?? []) await fn({ model: models[2], previousModel: models[1] }, ctx);
+  const drainingRec = await readLease(announcePort);
+  assert.ok(drainingRec.draining, "the key left by a switch is published while its server generates");
+  assert.equal(drainingRec.draining, drainingRec.active, "and equals the key the switched-away turn runs on");
+  ctx.model = models[2]; // pi applies the selection itself
+  const movedRec = await readLease(announcePort);
+  assert.notEqual(movedRec.active, movedRec.draining, "the new model attributes its own server, the old one stays draining");
+  a.state.busy = false;
+  b.state.busy = false;
+  await sleep(1600); // one poll sees the old server idle
+  assert.equal((await readLease(announcePort)).draining, null, "draining ends once the server reads idle");
+  ctx.model = models[1];
+  for (const fn of handlers["agent_settled"] ?? []) await fn({ aborted: false }, ctx);
   // own-slot dispatch while a lease is held
   // the child runs on the server this session is talking on, so our announcement must show that child
   // or a peer would read our own subagent as a competing holder of the key we lease

@@ -40,6 +40,7 @@ import {
   queueCounts,
   saneName,
   snapLeaseIdleMin,
+  tattleStep,
   type Candidate,
   type HostKind,
   type RankedCandidate,
@@ -244,6 +245,8 @@ interface PeerSession {
   model: string;
   // the server the holder is generating against right now, null when idle, so a peer can attribute busy samples
   active?: string | null;
+  // the key we left on a model switch whose in-flight request is still generating, attributed until it goes quiet
+  draining?: string | null;
   modelName?: string | null; // the holder's own name for that model
   leasing: string | null; // model key this session exclusively claims
   leasingFp?: string | null; // live /props fingerprint of the claimed server
@@ -469,6 +472,12 @@ export default function (pi: ExtensionAPI) {
   const ACTIVE_MAX_MS = 15 * 60_000; // a missed settle must not mark a slot ours forever
   const ourTurnActive = () => agentActive && Date.now() - agentActiveSince < ACTIVE_MAX_MS;
 
+  // a model switch does not cancel an in-flight request, the old server keeps generating with nobody
+  // publishing it, so the key we left stays attributed until that server reads idle or the window ends
+  let drainKey: string | undefined;
+  let drainUntil = 0;
+  const DRAIN_MAX_MS = 10 * 60_000;
+
   // live child subagents, session id to the model key each runs on
   // a child's work is never mistaken for a foreign holder of the slot its parent leased
   // a child running on the leased box is real use of it, which keeps the lease from idle-releasing
@@ -640,6 +649,8 @@ export default function (pi: ExtensionAPI) {
   // tattletale, servers seen serving a client without slice-of-pi and the token counter each last showed
   const tattled = new Map<string, number>();
   const tattleToks = new Map<string, number>();
+  // servers seen foreign once but not yet twice, a notice waits for the second consecutive observation
+  const tattlePending = new Set<string>();
 
   // OUR ENDPOINT
 
@@ -656,6 +667,8 @@ export default function (pi: ExtensionAPI) {
       model: c?.model ? modelKey(c.model) : "",
       // the server we are generating against right now, so a peer never mistakes our turn for a foreign client
       active: ourTurnActive() && c?.model && isFleetHost(c.model.baseUrl) ? modelKey(c.model) : null,
+      // the server an in-flight request outlived after a model switch, so a peer keeps attributing it to us
+      draining: drainKey && Date.now() < drainUntil ? drainKey : null,
       // what we call our own model, so peers can name it when their fleet view of this server differs from ours
       modelName: c?.model?.provider && c?.model?.id ? `${c.model.provider}/${c.model.id}` : null,
       // an idle-released claim is published as no claim, the box is free until this session uses it again
@@ -826,6 +839,7 @@ export default function (pi: ExtensionAPI) {
           modelName: holderModel,
           model: peerKey(str(j.model), holderModel) ?? "",
           active: str(j.active),
+          draining: str(j.draining),
           leasing: peerKey(str(j.leasing), holderLease),
           leasingFp: str(j.leasingFp),
           leasingName: holderLease,
@@ -847,15 +861,13 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function scanHost(ip: string): Promise<PeerSession[] | undefined> {
-    // canary on the base port, refused means nothing to find here so the rest of the range is skipped
-    // a timeout may mean the host is asleep, so keep whatever we knew before
+    // canary on the base port, a timeout may mean the host is asleep, so keep whatever we knew before
     const local = ip === "127.0.0.1";
     const first = await probe(ip, cfg.portBase, 900);
     if (first.kind === "slow") return undefined;
     const recs: PeerSession[] = [];
     if (first.kind === "data") recs.push(first.rec);
-    else if (!local) return recs; // remote host with nothing on the base port
-    // localhost keeps sweeping, a foreign app on the base port pushes our sessions up the range and local refusals are instant
+    // keep sweeping, a foreign app on the port pushes sessions up the range and a gap ends the sweep
     for (let port = cfg.portBase + 1; port < cfg.portBase + cfg.portSpan; port++) {
       const p = await probe(ip, port, local ? 900 : 1400);
       if (p.kind === "data") recs.push(p.rec);
@@ -901,15 +913,18 @@ export default function (pi: ExtensionAPI) {
   }
 
   // TATTLETALE
-  // every session key we can attribute activity to, ours, our children's, and every peer's claim or in-flight model
+  // every session key we can attribute activity to, ours including a switched-away server, our
+  // children's, and every peer claim, in-flight model or draining server
   function knownOwnerKeys(): string[] {
     const keys: string[] = [];
     const m = ctxRef?.model;
     if (ourTurnActive() && m && isFleetHost(m.baseUrl)) keys.push(modelKey(m));
+    if (drainKey) keys.push(drainKey);
     for (const k of childKeys.values()) keys.push(k);
     for (const r of peers.values()) {
       if (r.leasing) keys.push(r.leasing);
       if (r.active) keys.push(r.active);
+      if (r.draining) keys.push(r.draining);
     }
     return keys;
   }
@@ -929,13 +944,20 @@ export default function (pi: ExtensionAPI) {
       const prevToks = tattleToks.get(id);
       if (toks !== undefined) tattleToks.set(id, toks);
       const grew = prevToks !== undefined && toks !== undefined && toks > prevToks;
-      if (!foreignActivity(id, (s.busy ?? 0) > 0, grew, owners)) {
+      const step = tattleStep(foreignActivity(id, (s.busy ?? 0) > 0, grew, owners), tattlePending.has(id), tattled.has(id));
+      if (step === "clear") {
         tattled.delete(id);
+        tattlePending.delete(id);
         continue;
       }
-      if (tattled.has(id)) continue;
-      tattled.set(id, Date.now());
-      safeNotify(ctxRef, `slice-of-pi: ${tattleLabel(id)} is serving a client without slice-of-pi`, "warning");
+      if (step === "hold") continue;
+      if (step === "notify") {
+        tattlePending.delete(id);
+        tattled.set(id, Date.now());
+        safeNotify(ctxRef, `slice-of-pi: ${tattleLabel(id)} is serving a client without slice-of-pi`, "warning");
+        continue;
+      }
+      tattlePending.add(id);
     }
   }
 
@@ -1666,6 +1688,8 @@ export default function (pi: ExtensionAPI) {
       try {
         await refreshIdentity();
         const back = await pollSlots();
+        // a switched-away server that reads idle needs no more attributing, the window bounds a hung one
+        if (drainKey && (Date.now() >= drainUntil || slots.get(drainKey.split("/")[0])?.state === "idle")) drainKey = undefined;
         await pollPeers();
         renderWidget();
         enforceClaimScope(); // a resumed claim is checked once against what the box really is
@@ -4454,6 +4478,15 @@ ${r.text}`,
     }
   });
 
+  // progress inside a turn keeps the active stamp fresh, a long turn stays attributable and a missed
+  // settle still expires once the events stop
+  pi.on("tool_call", () => {
+    if (agentActive) agentActiveSince = Date.now();
+  });
+  pi.on("message_end", () => {
+    if (agentActive) agentActiveSince = Date.now();
+  });
+
   pi.on("session_shutdown", async (event) => {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = undefined;
@@ -4528,6 +4561,16 @@ ${r.text}`,
     if (leasedByOther(key)) {
       await bounce(event.model, (event as { previousModel?: typeof event.model }).previousModel);
       return;
+    }
+    // a switch does not cancel an in-flight request, the old server keeps generating, so its key stays
+    // attributed to us until that server goes quiet, see drainKey
+    const prev = (event as { previousModel?: typeof event.model }).previousModel;
+    if (!reverting && agentActive && prev && isFleetHost(prev.baseUrl)) {
+      const prevKey = modelKey(prev);
+      if (prevKey !== key) {
+        drainKey = prevKey;
+        drainUntil = Date.now() + DRAIN_MAX_MS;
+      }
     }
     // our own moves carry the lease with them, see moveClaimWithSession
     if (leasingEnabled && !reverting) {

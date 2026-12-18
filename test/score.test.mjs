@@ -7,6 +7,7 @@ import {
   dedupeFleet,
   fingerprintProps,
   foreignActivity,
+  tattleStep,
   groupProviders,
   KIND_RANK,
   localityScore,
@@ -391,5 +392,12 @@ assert.equal(foreignActivity("srv-a", false, true, ["srv-b/m"]), true, "token gr
 assert.equal(foreignActivity("srv-a", false, true, ["srv-a/m"]), false, "and our own active key attributes it");
 assert.equal(foreignActivity("srv-a", false, false, []), false, "a quiet server never tattles");
 assert.equal(foreignActivity("srv-a", true, false, ["srv-ab/m"]), true, "a sibling identity is not an owner");
+
+// the notice waits for a second consecutive observation, one tail from our own finished request is not enough
+assert.equal(tattleStep(false, false, false), "clear", "a quiet server clears any state");
+assert.equal(tattleStep(true, false, false), "arm", "the first foreign observation only arms");
+assert.equal(tattleStep(false, true, false), "clear", "one quiet poll disarms a pending server");
+assert.equal(tattleStep(true, true, false), "notify", "a second consecutive observation notifies");
+assert.equal(tattleStep(true, true, true), "hold", "a confirmed episode stays quiet");
 
 console.log("score.test.mjs: all assertions passed");

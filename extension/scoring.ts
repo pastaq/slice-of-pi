@@ -680,6 +680,15 @@ export function foreignActivity(serverId: string, busy: boolean, grew: boolean, 
   return !owners.some((k) => k === serverId || k.startsWith(prefix));
 }
 
+// one observation can be a tail of our own request that just finished, so the notice waits
+// for a second consecutive one, a single short foreign request between polls is missed by design
+export function tattleStep(foreign: boolean, pending: boolean, confirmed: boolean): "clear" | "hold" | "notify" | "arm" {
+  if (!foreign) return "clear";
+  if (confirmed) return "hold";
+  if (pending) return "notify";
+  return "arm";
+}
+
 // the human queue prints how much is waiting, running and finished
 // the counts come from the entries themselves, since a bounded wait can free a slot while its child lives on
 export function queueCounts(items: { status: string }[]): { waiting: number; running: number; ended: number } {

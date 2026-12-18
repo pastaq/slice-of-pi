@@ -4,6 +4,12 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.7.2] - 2026-12-18
+
+### Bug fixes
+
+- drain the server a model switch leaves
+
 ## [0.7.1] - 2026-12-18
 
 ### Bug fixes

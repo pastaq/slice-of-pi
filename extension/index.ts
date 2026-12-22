@@ -41,7 +41,10 @@ import {
   queueCounts,
   saneName,
   snapLeaseIdleMin,
+  tattleModeOf,
+  tattleWatches,
   tattleStep,
+  type TattleMode,
   type Candidate,
   type HostKind,
   type RankedCandidate,
@@ -349,7 +352,7 @@ export function loadConfig(): {
   childShortcut: string;
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
-  tattletale: boolean;
+  tattletale: TattleMode;
 } {
   let cfg: Record<string, unknown> = {};
   for (const file of [`${PKG_ID}.json`]) {
@@ -385,8 +388,8 @@ export function loadConfig(): {
     // escape hatch allowing a tailnet-only server to be leased, off by default, see leaseScope
     allowTailnetLease:
       cfg.allowTailnetLeases === true || ["1", "true", "yes"].includes(String(envOf("ALLOW_TAILNET_LEASE") ?? "").toLowerCase()),
-    // tattles about clients hitting fleet servers without slice-of-pi, on unless the config says false
-    tattletale: cfg.tattletale !== false,
+    // tattles about clients hitting fleet servers without slice-of-pi, off all or leased
+    tattletale: tattleModeOf(cfg.tattletale),
   };
 }
 
@@ -515,6 +518,7 @@ export default function (pi: ExtensionAPI) {
   type SubagentMode = (typeof SUBAGENT_MODES)[number];
   let subagentMode: SubagentMode = "remote"; // an entry from before the tri-state starts off, see session_start
   let legacySubagents = false;
+  let tattleMode: TattleMode = cfg.tattletale; // off, all or leased, the config file keeps the choice
   // foreign subagent plugins found at start, native is always in the list
   const providerModulesDir = join(homedir(), ".pi/agent/npm/node_modules");
   const foreignProviders = providerEntries(providerModulesDir);
@@ -950,9 +954,18 @@ export default function (pi: ExtensionAPI) {
   // a fleet server serving a client that is not slice-of-pi gets one notice per episode,
   // re-armed once the server goes quiet or its activity becomes attributable again
   function checkTattle(): void {
-    if (!cfg.tattletale || !ctxRef) return;
+    if (!ctxRef) return;
     const owners = knownOwnerKeys();
+    // leased mode watches only the server the held lease names, an idle released lease still names it
+    const leasedServer = leasingEnabled && heldKey ? heldKey.split("/")[0] : null;
     for (const [id, s] of slots) {
+      // a server outside the current mode loses its state, so a mode switch never leaves a stale episode
+      if (!tattleWatches(tattleMode, id, leasedServer)) {
+        tattled.delete(id);
+        tattleToks.delete(id);
+        tattlePending.delete(id);
+        continue;
+      }
       if (s.state !== "idle" && s.state !== "busy") {
         tattled.delete(id);
         tattleToks.delete(id);
@@ -1503,6 +1516,13 @@ export default function (pi: ExtensionAPI) {
     if (subagentMode === "local") return "this box only";
     if (subagentMode === "off") return "no delegation";
     return "other boxes only";
+  }
+
+  // what each tattletale mode watches, in a few words
+  function tattleWhy(mode: TattleMode): string {
+    if (mode === "off") return "foreign clients go unreported";
+    if (mode === "leased") return "only this session's leased box reports foreign clients";
+    return "any server serving a client without slice-of-pi gets a notice";
   }
 
   function renderWidget() {
@@ -3861,24 +3881,31 @@ export default function (pi: ExtensionAPI) {
     renderWidget();
   }
 
-  // the provider row, which runner children go through, bare cycles the discovered list
-  // the runner choice belongs to the person, so it goes to the file every session reads at start, other keys untouched
-  function saveProviderSetting(name: string): void {
+  // the tattletale row, the mode belongs to the person so it goes to the file every session reads at start
+  function setTattleFor(ctx: ExtensionCommandContext, mode: TattleMode): void {
+    tattleMode = mode;
+    saveConfigSetting("tattletale", mode);
+    ctx.ui.notify(`slice-of-pi: tattletale ${mode} — ${tattleWhy(mode)}`, "info");
+    renderWidget();
+  }
+
+  // a personal choice goes to the file every session reads at start, read-modify-write so other keys stay untouched
+  function saveConfigSetting(key: string, value: unknown): void {
     const file = join(homedir(), ".pi/agent", `${PKG_ID}.json`);
-    let cfg: Record<string, unknown> = {};
+    let fileCfg: Record<string, unknown> = {};
     if (existsSync(file)) {
       try {
         const parsed = configObject(parseJson(readFileSync(file, "utf8")));
         if (!parsed) return;
-        cfg = parsed;
+        fileCfg = parsed;
       } catch {
         // a file we cannot read stays as it is, since overwriting it would take another key with it
         return;
       }
     }
-    cfg.subagentProvider = name;
+    fileCfg[key] = value;
     try {
-      writeJsonAtomic(file, `${JSON.stringify(cfg, null, 2)}\n`);
+      writeJsonAtomic(file, `${JSON.stringify(fileCfg, null, 2)}\n`);
     } catch {
       // a home we cannot write leaves the choice for this session only
     }
@@ -3891,7 +3918,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     providerName = want ? want : providerList[(providerList.indexOf(providerName) + 1) % providerList.length];
-    saveProviderSetting(providerName);
+    saveConfigSetting("subagentProvider", providerName);
     persistFlags();
     ctx.ui.notify(`slice-of-pi: subagent provider ${providerName === NATIVE_PROVIDER ? "slice-of-pi, children run as plain focused tasks" : providerName}`, "info");
     renderWidget();
@@ -3909,7 +3936,7 @@ export default function (pi: ExtensionAPI) {
   // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
   pi.registerCommand("lease", {
     description:
-      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · autolease [on|off|minutes] · queue <task> · dispatch <task> · subagent_provider [name] · children [kill <#>] · status",
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · tattletale [off|all|leased] · autolease [on|off|minutes] · queue <task> · dispatch <task> · subagent_provider [name] · children [kill <#>] · status",
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const raw = args.trim();
@@ -3941,6 +3968,18 @@ export default function (pi: ExtensionAPI) {
           setSubagentModeFor(ctx, subagentModeFrom(lower, subagentMode));
           return;
         }
+        if (which === "tattletale") {
+          if (!tail) {
+            ctx.ui.notify(`slice-of-pi: tattletale is ${tattleMode} — ${tattleWhy(tattleMode)}`, "info");
+            return;
+          }
+          if (lower === "off" || lower === "all" || lower === "leased") {
+            setTattleFor(ctx, lower);
+            return;
+          }
+          ctx.ui.notify(`slice-of-pi: /lease tattletale takes off | all | leased — got "${tail}"`, "error");
+          return;
+        }
         if (which === "subagent_provider" || which === "subagentprovider") {
           if (!tail) {
             ctx.ui.notify(`slice-of-pi: subagent provider is ${providerName}. available: ${providerList.join(", ")}`, "info");
@@ -3962,7 +4001,7 @@ export default function (pi: ExtensionAPI) {
             // a bare number sets the interval, which is the thing people actually want
             setLeaseIdleFor(ctx, Number(lower));
           } else if (lower && lower !== "on" && lower !== "off") {
-            ctx.ui.notify(`slice-of-pi: /lease autolease takes on | off | 5 | 15 | 30 | 60 — got "${tail}"`, "error");
+            ctx.ui.notify(`slice-of-pi: /lease autolease takes on|off|minutes, minutes snap to ${LEASE_IDLE_CHOICES_MIN.join("|")} — got "${tail}"`, "error");
           } else {
             setAutoReleaseFor(ctx, nextFlag(lower, autoRelease));
           }
@@ -4019,13 +4058,13 @@ export default function (pi: ExtensionAPI) {
           leaseStatus(ctx);
           return;
         }
-        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | subagents | autolease | queue | dispatch | children | status — got "${head}"`, "error");
+        ctx.ui.notify(`slice-of-pi: /lease takes set_lease | subagents | tattletale | autolease | queue | dispatch | children | status — got "${head}"`, "error");
         return;
       }
 
       if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
         ctx.ui.notify(
-          "slice-of-pi: the menu needs TUI mode. In scripts use: /lease set_lease [on|off|<provider/model>] · /lease subagents [local|remote] · /lease autolease [on|off|minutes] · /lease dispatch <task> · /lease status",
+          "slice-of-pi: the menu needs TUI mode. In scripts use: /lease set_lease [on|off|<provider/model>] · /lease subagents [local|remote] · /lease tattletale [off|all|leased] · /lease autolease [on|off|minutes] · /lease dispatch <task> · /lease status",
           "error",
         );
         return;
@@ -4048,20 +4087,21 @@ export default function (pi: ExtensionAPI) {
         const items: SettingItem[] = [leaseItem,
           {
             id: "subagents",
-            label: "Subagents · where they may run",
+            label: "Subagents domain:",
             currentValue: subagentMode,
             values: ["remote", "local", "off"],
           },
           {
             id: "subagent_provider",
-            label: "Subagent provider · which runner children go through",
+            label: "Subagent provider:",
             currentValue: providerName,
             values: providerList,
           },
-          { id: "autolease", label: "Auto-release lease · idle box goes back", currentValue: autoRelease ? "on" : "off", values: ["on", "off"] },
+          { id: "tattletale", label: "Tattletale reporting:", currentValue: tattleMode, values: ["all", "leased", "off"] },
+          { id: "autolease", label: "Lease idle policy:", currentValue: autoRelease ? "timeout" : "retain", values: ["timeout", "retain"] },
           {
             id: "idle",
-            label: "Auto-release after · unused",
+            label: "Lease idle timeout:",
             currentValue: `${snapLeaseIdleMin(leaseIdleMs / 60_000)} min`,
             values: LEASE_IDLE_CHOICES_MIN.map((m) => `${m} min`),
           },
@@ -4096,8 +4136,10 @@ export default function (pi: ExtensionAPI) {
               setSubagentModeFor(ctx, newValue as SubagentMode);
             } else if (id === "subagent_provider") {
               setProviderFor(ctx, newValue);
+            } else if (id === "tattletale") {
+              setTattleFor(ctx, newValue as TattleMode);
             } else if (id === "autolease") {
-              setAutoReleaseFor(ctx, newValue === "on");
+              setAutoReleaseFor(ctx, newValue === "timeout");
             } else if (id === "idle") {
               setLeaseIdleFor(ctx, Number(newValue.replace(/[^0-9.]/g, "")));
             }

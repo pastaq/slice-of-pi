@@ -8,6 +8,8 @@ import {
   fingerprintProps,
   foreignActivity,
   graceKeys,
+  tattleModeOf,
+  tattleWatches,
   tattleStep,
   groupProviders,
   KIND_RANK,
@@ -264,13 +266,13 @@ assert.equal(isSelfRecord(SELF, { sessionId: "pi-desk1-7", hostname: "desk1", pi
 assert.equal(isSelfRecord(SELF, { sessionId: "", hostname: "", pid: 0 }), false, "empty fields are not identity");
 
 // lease idle policy, the window the holder offers and what peers do with it
-for (const [want, got] of [[5, 5], [15, 15], [30, 30], [60, 60], [20, 15], [25, 30], [45, 60], [50, 60], [7, 5], [1000, 60], [0, 30], [undefined, 30], ["nope", 30]]) {
+for (const [want, got] of [[5, 5], [7, 5], [8, 10], [9, 10], [10, 10], [12, 10], [13, 15], [15, 15], [20, 15], [25, 30], [30, 30], [45, 60], [50, 60], [60, 60], [1000, 60], [0, 30], [undefined, 30], ["nope", 30]]) {
   assert.equal(snapLeaseIdleMin(want), got, `idle window ${String(want)} snaps to ${got} min (nearest interval, ties up)`);
 }
 // a tie between two intervals keeps at least what was asked, it never halves the hold
-assert.equal(snapLeaseIdleMin(10), 15, "10 min sits midway between 5 and 15 and must not be held for 5");
+assert.equal(snapLeaseIdleMin(12.5), 15, "12.5 sits midway between 10 and 15 and must not be held for 10");
 assert.equal(snapLeaseIdleMin(22.5), 30, "a midway ask rounds up to the longer hold");
-assert.deepEqual([...LEASE_IDLE_CHOICES_MIN], [5, 15, 30, 60], "the offered intervals are 5/15/30/60");
+assert.deepEqual([...LEASE_IDLE_CHOICES_MIN], [5, 10, 15, 30, 60], "the offered intervals are 5, 10, 15, 30 and 60");
 // a peer's name for the box it holds is printed as-is, so it takes the same bound as a key part
 assert.equal(saneName("box_b/Model-Alpha"), "box_b/Model-Alpha", "a normal claim name survives");
 assert.equal(saneName("  box_b/Model-Alpha  "), "box_b/Model-Alpha", "surrounding space is trimmed");
@@ -400,6 +402,22 @@ assert.equal(tattleStep(true, false, false), "arm", "the first foreign observati
 assert.equal(tattleStep(false, true, false), "clear", "one quiet poll disarms a pending server");
 assert.equal(tattleStep(true, true, false), "notify", "a second consecutive observation notifies");
 assert.equal(tattleStep(true, true, true), "hold", "a confirmed episode stays quiet");
+
+// the tattletale mode, config keeps the legacy boolean and the new strings, unset falls back to leased
+assert.equal(tattleModeOf(false), "off", "legacy false is off");
+assert.equal(tattleModeOf(true), "all", "legacy true is all");
+assert.equal(tattleModeOf(undefined), "leased", "unset is leased");
+assert.equal(tattleModeOf("all"), "all", "the all string passes through");
+assert.equal(tattleModeOf("leased"), "leased", "the leased string passes through");
+assert.equal(tattleModeOf(" OFF "), "off", "a padded uppercase string still parses");
+assert.equal(tattleModeOf(42), "leased", "a number is not a mode and falls back to leased");
+
+// which servers a mode watches, leased matches only the held lease's own server
+assert.equal(tattleWatches("all", "srv-a", null), true, "all watches every server even with no lease");
+assert.equal(tattleWatches("leased", "srv-a", "srv-a"), true, "leased watches the held lease's server");
+assert.equal(tattleWatches("leased", "srv-b", "srv-a"), false, "leased ignores every other server");
+assert.equal(tattleWatches("leased", "srv-a", null), false, "leased with no lease held watches nothing");
+assert.equal(tattleWatches("off", "srv-a", "srv-a"), false, "off watches nothing at all");
 
 // the request a session leaves behind keeps running after that session ends and stops publishing keys, so
 // the last keys it showed keep owning the server while it reads busy and release the moment it reads quiet

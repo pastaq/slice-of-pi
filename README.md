@@ -93,7 +93,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚐ remote · ⇆ :8790 · 
 | `/lease` | settings list, space toggles, esc closes |
 | `/lease set_lease on\|off` | claim or release this session's model |
 | `/lease set_lease <provider/model>` | claim that model and move onto it, naming the session pushed off by tag |
-| `/lease autolease on\|off\|5\|15\|30\|60` | idle-release policy, default on at 30 minutes |
+| `/lease autolease on\|off\|minutes` | idle-release policy, minutes snap to 5, 10, 15, 30 or 60, default on at 30 minutes |
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
 | `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it, the choice is stored in the config file, and a run through `pi-subagents` also shows in their own fleet view |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
@@ -118,7 +118,7 @@ that would let a remote session push people off a machine they are using on thei
 blocking it after its own VPN drops. `/lease` refuses with a note rather than an error, selection stays
 available, and `allowTailnetLeases: true` overrides it.
 
-An idle lease releases itself, default on at 30 minutes with choices 5, 15, 30 and 60. The holder's poll
+An idle lease releases itself, on by default at 30 minutes, the offered choices are 5, 10, 15, 30 and 60. The holder's poll
 timer releases it and every peer also judges the published timestamp on its own clock, so an asleep or
 crashed holder blocks nobody. A released lease lends its box, and using the model again re-claims it. The
 lease follows the box you stand on, so switching models off a claimed box releases it.
@@ -130,8 +130,15 @@ note, slash commands still pass, and it moves as soon as a slot frees.
 
 ### Tattletale
 
-Every poll cycle the plugin checks each fleet server for activity it cannot attribute to a slice-of-pi
-session. A session announces the model it is using through `GET /lease`, so tokens moving on a server no
+The tattletale has three modes. `leased`, the default, checks the one box this session's lease names, so
+only requests against a host you are leasing that are not yours get reported, and with no lease held
+nothing is watched. `all` widens the check to every fleet server each poll cycle for activity it cannot
+attribute to a slice-of-pi session. `off` disables the feature entirely.
+
+`/lease tattletale off | all | leased` switches modes and the `/lease` menu carries the same row. The choice
+is written to the config file, so every session on this host reads it at start.
+
+A session announces the model it is using through `GET /lease`, so tokens moving on a server no
 session claims means a client is running without the plugin, a script or someone's own terminal pointed at
 the port. The session gets one warning per episode naming the box and port, the state stays visible in
 `/lease status` and `fleet_status`, and the notice re-arms once the server goes quiet or its activity
@@ -145,7 +152,8 @@ socket check on the named box while the request is in flight to see it, then map
 ssh <you>@<box> "ss -tn state established '( sport = :8080 )'"
 ```
 
-`"tattletale": false` in the config file silences the feature.
+The config file carries the mode as `"tattletale": "off" | "all" | "leased"`. The legacy boolean still
+works, `"tattletale": false` means off, `"tattletale": true` means all, and an unset key means leased.
 
 ### Runners
 

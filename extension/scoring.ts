@@ -576,13 +576,13 @@ export function clamp(x: number, lo: number, hi: number): number {
 // an idle session's agent cannot flip anything since no turn is running to notice, so the signal is a timestamp
 // the holder publishes when it last used the claimed box plus the window it will hold it unused
 // every peer judges the claim itself, so nothing depends on the idle holder waking up
-export const LEASE_IDLE_CHOICES_MIN = [5, 15, 30, 60] as const;
+export const LEASE_IDLE_CHOICES_MIN = [5, 10, 15, 30, 60] as const;
 const LEASE_IDLE_DEFAULT_MIN = 30;
 const CLAIM_GRACE_CAP_MS = 5 * 60_000;
 // beyond this the two clocks disagree too much to trust, so no correction is applied
 const SKEW_CAP_MS = 10 * 60_000;
 
-// snap a requested idle window to one of the offered intervals, 5 15 30 60 minutes
+// snap a requested idle window to the offered intervals, 5, 10, 15, 30 and 60 minutes
 export function snapLeaseIdleMin(v: unknown): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) return LEASE_IDLE_DEFAULT_MIN;
@@ -693,6 +693,27 @@ export function graceKeys(seen: Map<string, number>, busyOf: (serverId: string) 
     live.push(key);
   }
   return live;
+}
+
+// the tattletale has three modes, off watches nothing, all watches every fleet server and
+// leased watches only the server this session's held lease names
+export type TattleMode = "off" | "all" | "leased";
+
+// config accepts the legacy boolean and the mode strings, false means off and true means all,
+// unset and anything unrecognised fall back to leased rather than silencing the feature
+export function tattleModeOf(v: unknown): TattleMode {
+  if (v === false) return "off";
+  if (v === true) return "all";
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return s === "off" || s === "all" || s === "leased" ? (s as TattleMode) : "leased";
+}
+
+// which servers the current mode watches, leased matches only the held lease's own server
+// and a null leasedServer means no lease is held so nothing is watched
+export function tattleWatches(mode: TattleMode, serverId: string, leasedServer: string | null): boolean {
+  if (mode === "all") return true;
+  if (mode === "leased") return leasedServer !== null && serverId === leasedServer;
+  return false;
 }
 
 // one observation can be a tail of our own request that just finished, so the notice waits

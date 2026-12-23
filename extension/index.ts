@@ -1847,6 +1847,8 @@ export default function (pi: ExtensionAPI) {
   function noteLeaseUse(): void {
     if (!leasingEnabled || !heldKey) return;
     lastLeaseUseAt = Date.now();
+    // fresh use reclaims an idle-released box at once, a poll pass can be slow and peers must not see it free while we generate on it
+    if (leaseExpired && autoRelease) reclaimLease();
   }
 
   // runs on the poll timer and not on an agent turn, since an idle session has no turn that could notice anything

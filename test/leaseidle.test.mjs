@@ -204,12 +204,11 @@ async function main() {
   assert.ok(!/elsewhere|thief/.test(st.content[0].text), "and no host or session name of theirs reaches the screen");
   assert.match(st.content[0].text, /idle-released lan_box\/alpha\.m/, "and our own released lease is not reported as a claim");
 
-  // using it again re-claims it
+  // using it again re-claims it, inside the turn that uses it and not at the end of a slow poll pass
   const n3 = notes.length;
   for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx); // a turn on the claimed model
-  await sleep(800);
   const c = await read();
-  assert.equal(c.leasing, key, "using the box takes the claim back");
+  assert.equal(c.leasing, key, "using the box takes the claim back at once");
   assert.equal(c.leaseExpired, false, "and it is exclusive again");
   const reclaimMsg = since(n3);
   assert.match(reclaimMsg, /re-claiming it from peer [0-9a-f]{4}/, `re-claim names the holder being pushed out by tag: ${reclaimMsg}`);

@@ -4,6 +4,13 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.7.4] - 2026-12-23
+
+### Bug fixes
+
+- re-claim an idle-released lease at once on fresh use
+- Add missing toggle for tattletale to TUI, clean up existing TUI
+
 ## [0.7.2] - 2026-12-18
 
 ### Bug fixes

@@ -4,6 +4,12 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.9.0] - 2026-12-30
+
+### Features
+
+- gate subagent dispatch behind the /fleet allowlist
+
 ## [0.8.0] - 2026-12-30
 
 ### Features

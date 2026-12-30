@@ -157,7 +157,7 @@ const sent = [];
   // the widget line as the human asked for it, our own box's state and this session's lease flag
   // not a tally of what strangers hold
   assert.match(bar, /\u29c8 idle/, `the bar shows whether the box we are on is free: ${bar}`);
-  assert.match(bar, /\u2691 lan_box \u00b7 \u2690 remote/, `the filled flag is the claim and the outline flag is the delegation mode: ${bar}`);
+  assert.match(bar, /\u2691 lan_box \u00b7 \u2699 remote/, `the filled flag is the claim and the gear is the delegation mode: ${bar}`);
   assert.doesNotMatch(bar, /remote claim/, "no claim tally in the status line");
 
   // the claim is self-describing, what the server runs and what we call it

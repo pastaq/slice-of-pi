@@ -79,14 +79,22 @@ import {
 import {
   childBodyLines,
   clip,
+  createJournal,
   durOf,
   endedTurn,
+  journalApply,
+  journalSteer,
+  keepPinned,
   lastToolName,
   panelHeight,
   parseTranscript,
   rosterWidth,
   scrollWindow,
   tailText,
+  viewLines,
+  type ViewLine,
+  type ViewTint,
+  type Journal,
 } from "./transcript.ts";
 
 // pi does not export its Model type, and this is the object ctx.model hands us
@@ -360,6 +368,20 @@ export function chordOf(value: unknown, fallback = CHILD_SHORTCUT): string {
 }
 
 // a settings file must parse to an object, an array or a primitive is treated as no file since reading its properties only yields defaults
+// thinking visibility follows pi's own setting, the project copy of settings.json wins, default visible
+export function hideThinkingBlock(cwd: string): boolean {
+  let hide = false;
+  for (const path of [`${homedir()}/.pi/agent/settings.json`, `${cwd}/.pi/settings.json`]) {
+    try {
+      const cfg = configObject(JSON.parse(readFileSync(path, "utf8")));
+      if (cfg && typeof cfg.hideThinkingBlock === "boolean") hide = cfg.hideThinkingBlock;
+    } catch {
+      // an absent or unreadable settings file keeps the answer we already have
+    }
+  }
+  return hide;
+}
+
 export function configObject(parsed: unknown): Record<string, unknown> | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   return parsed as Record<string, unknown>;
@@ -1823,7 +1845,7 @@ export default function (pi: ExtensionAPI) {
       leaseCell = `\u2691 ${boxNameOf(heldKey)}`;
       if (leaseExpired) leaseCell += " lent";
     }
-    const parts = [`\u26c1 ${idle}/${total} idle`, `\u29c8 ${slotState}`, leaseCell, `\u2690 ${subagentMode}`];
+    const parts = [`\u26c1 ${idle}/${total} idle`, `\u29c8 ${slotState}`, leaseCell, `\u2699 ${subagentMode}`];
     if (parked) parts.push(`parked on ${boxNameOf(parked.key)} \u00b7 ${parked.tag} holds it`);
     parts.push(myPort ? `\u21c6 :${myPort}` : "\u21c6 silent");
     // the counts come from the entries, since a bounded wait frees a slot while its child lives on
@@ -2495,6 +2517,8 @@ export default function (pi: ExtensionAPI) {
     pid?: number;
     rediscovered?: boolean;
     runner: string;
+    // the live transcript journal fed by the rpc stream, the children view renders it as a mini session
+    journal: Journal;
   };
   const childJobs = new Map<string, ChildJob>();
   // the live process and last steering text per child, a steering message rides the child's rpc stdin
@@ -2632,6 +2656,8 @@ export default function (pi: ExtensionAPI) {
       // the pipe is gone, the child has already ended
       return false;
     }
+    // steering enters history at the moment we send it, the way pi shows it, and the child's own record folds away
+    if (message !== undefined) journalSteer(job.journal, message);
     // words written while the child sat settled are remembered, get_messages runs them instead of closing over them
     if (message !== undefined && entry) {
       entry.steer = message;
@@ -2728,6 +2754,7 @@ export default function (pi: ExtensionAPI) {
         pid: m.pid,
         rediscovered: true,
         runner: typeof m.runner === "string" ? m.runner : NATIVE_PROVIDER,
+        journal: createJournal(),
       };
       childJobs.set(sid, job);
       const ended = adoptedResult(sid);
@@ -2892,8 +2919,10 @@ export default function (pi: ExtensionAPI) {
       status: "running",
       detached: false,
       runner: providerName,
+      journal: createJournal(),
     };
     childJobs.set(job.id, job);
+    journalSteer(job.journal, task); // the history opens on the prompt, the way a pi session does
     publishProviderRun(job, "running");
     const done = new Promise<{ text: string; code: number | null }>((resolveP, reject) => {
       // a child keeps a session sidecar in scratch space so the children view can show its tool calls
@@ -2943,7 +2972,8 @@ export default function (pi: ExtensionAPI) {
         success?: boolean;
         error?: string;
         data?: { messages?: Array<{ role?: string; content?: unknown }> };
-        assistantMessageEvent?: { type?: string; delta?: string };
+        assistantMessageEvent?: Record<string, unknown>;
+        message?: unknown;
       };
       // rpc stdout is JSONL, a text delta builds the tail the views show, agent_settled ends the run
       const handleRpcLine = (s: string): void => {
@@ -2956,6 +2986,8 @@ export default function (pi: ExtensionAPI) {
           job.out = keepTail(job.out, `${s}\n`);
           return;
         }
+        // every stream event feeds the journal so the view shows thinking and tools in real time
+        journalApply(job.journal, rec);
         if (rec.type === "message_update" && rec.assistantMessageEvent?.type === "text_delta") {
           job.out = keepTail(job.out, String(rec.assistantMessageEvent.delta ?? ""));
           return;
@@ -3085,7 +3117,9 @@ export default function (pi: ExtensionAPI) {
           let selKey: string | undefined;
           let viewTop = 0;
           let follow = true;
-          let raw = false;
+          let lastLen = 0;
+          let lastJobId: string | undefined;
+          let expanded = false;
           let draft: string | undefined;
           let draftMode: "steer" | "follow_up" = "steer";
           let closed = false;
@@ -3133,6 +3167,31 @@ export default function (pi: ExtensionAPI) {
           const pad = (s: string, w: number): string => `${s}${" ".repeat(Math.max(0, w - visibleWidth(s)))}`;
           const padLeft = (s: string, w: number): string => `${" ".repeat(Math.max(0, w - visibleWidth(s)))}${s}`;
           const edge = (s: string): string => theme.fg("border", s);
+          // the same theme tokens pi's own components use, so the pane reads like a mini pi window.
+          // blocks paint to the full pane width so the background tint forms a block, the way pi paints its boxes.
+          // a block fills the whole row so the tint reads as a block, the way pi boxes a user row or a tool run
+          type BlockBg = "userMessageBg" | "toolSuccessBg" | "toolErrorBg" | "toolPendingBg";
+          const blockOf = (tint: ViewTint): BlockBg =>
+            tint === "err" ? "toolErrorBg" : tint === "pending" ? "toolPendingBg" : "toolSuccessBg";
+          const block = (body: string, raw: string, w: number, tok: BlockBg): string =>
+            theme.bg(tok, `${body}${" ".repeat(Math.max(0, w - visibleWidth(raw)))}`);
+          // viewLines carries the one column inset pi pads its output with, so paint adds none of its own
+          const paint = (l: ViewLine, w: number): string => {
+            if (l.kind === "gap") return "";
+            const bg = l.tint === undefined ? undefined : blockOf(l.tint);
+            if (l.kind === "pad") return bg === undefined ? "" : block("", "", w, bg);
+            if (l.kind === "user") return block(theme.fg("userMessageText", l.text), l.text, w, "userMessageBg");
+            if (l.kind === "thinking" || l.kind === "thinkingLabel") return theme.italic(theme.fg("thinkingText", l.text));
+            if (bg === undefined) return l.text;
+            if (l.kind === "tool") {
+              const head = theme.fg("toolTitle", theme.bold(l.text));
+              const raw = l.args === undefined ? l.text : `${l.text} ${l.args}`;
+              const body = l.args === undefined ? head : `${head} ${theme.fg("muted", l.args)}`;
+              return block(body, raw, w, bg);
+            }
+            const body = l.kind === "hint" ? theme.fg("muted", l.text) : theme.fg("toolOutput", l.text);
+            return block(body, l.text, w, bg);
+          };
           const rowsOf = (): number => (typeof process.stdout.rows === "number" && process.stdout.rows > 0 ? process.stdout.rows : 24);
           const okJob = (j: ChildJob): boolean => j.status === "running" || j.code === 0 || j.code === null;
           const stateOf = (j: ChildJob): string => {
@@ -3148,17 +3207,21 @@ export default function (pi: ExtensionAPI) {
             else if (okJob(j)) glyph = "\u2713";
             const state = stateOf(j);
             const label = cut(`${isSel ? "\u25b8" : " "} ${glyph} ${j.provider}/${j.modelId}`, w - state.length - 1);
-            return theme.fg(isSel ? "accent" : "muted", pad(`${label} ${state}`, w));
+            // a running child is the interesting row, a failed one must not hide in the muted column
+            const stateColor = j.status === "running" ? "accent" : okJob(j) ? "success" : "error";
+            return theme.fg(isSel ? "accent" : "muted", pad(`${label} ${theme.fg(stateColor, state)}`, w));
           };
-          const bodyLines = (job: ChildJob): string[] => {
-            if (raw) {
-              const out = tailText(job.out, CHILD_OUT_KEEP);
-              if (out.trim()) return out.split("\n");
-              if (job.err.trim()) return job.err.split("\n");
-              return ["no stdout tail, the child writes its answer when it finishes"];
-            }
-            const text = readChildTranscript(job.id);
-            return childBodyLines(job.out, job.err, text === undefined ? undefined : tailText(text, CHILD_OUT_KEEP));
+          const bodyLines = (job: ChildJob, bw: number): string[] => {
+            // a live child journals its own stream, an adopted one has the sidecar as its only full record
+            const sidecar = tailText(readChildTranscript(job.id) ?? "", CHILD_OUT_KEEP);
+            const entries = job.journal.messages.length > 0 ? job.journal.messages : parseTranscript(sidecar);
+            // blocks inset their text by one column, so the wrap leaves room for the inset and the tint still fills the row
+            const hide = hideThinkingBlock(job.cwd); // the human's own thinking setting, read fresh each render
+            const lines = viewLines(entries, expanded, Math.max(12, bw - 2), job.status === "running", hide).map((l) =>
+              paint(l, bw),
+            );
+            if (lines.length > 0) return lines;
+            return childBodyLines(job.out, job.err, sidecar).map((l) => cut(l, bw));
           };
           const sendDraft = (job: ChildJob): void => {
             const mode = draftMode;
@@ -3200,25 +3263,36 @@ export default function (pi: ExtensionAPI) {
               const bodyH = Math.max(4, h - 6);
               const left: string[] = [theme.fg("accent", pad(` children ${jobs.length}`, rw))];
               for (let i = 0; i < jobs.length && left.length < bodyH; i++) left.push(rosterRow(jobs[i], rw, i === index));
-              const all = bodyLines(job);
+              const all = bodyLines(job, bw);
+              if (job.id !== lastJobId) {
+                lastJobId = job.id;
+                follow = true;
+              } else if (!follow) {
+                // scrolled up to review, so pin that content instead of sliding it off as new lines land.
+                // a re-render after a toggle is not growth, so an unknown baseline counts as none.
+                viewTop = keepPinned(false, viewTop, lastLen < 0 ? 0 : all.length - lastLen);
+              }
+              lastLen = all.length;
               const win = scrollWindow(all, Math.max(4, bodyH - 3), viewTop);
               viewTop = win.scrollY;
+              follow = viewTop === 0; // back at the last line, so following resumes
               const tool = lastToolName(readChildTranscript(job.id));
               const head = `${theme.fg("accent", cut(`${job.provider}/${job.modelId}`, 40))} \u00b7 ${theme.fg(okJob(job) ? "success" : "error", stateOf(job))} \u00b7 runner ${cut(job.runner, 20)}`;
               const right: string[] = [
                 pad(head, bw),
                 pad(`${theme.fg("muted", "task")} ${cut(clip(job.task, 200), bw - 5)}`, bw),
                 pad(
-                  `${tool ? `tool ${cut(tool, 20)} \u00b7 ` : ""}${raw ? "raw output" : "transcript"} \u00b7 ${follow ? "following end" : `+${viewTop} from end`}${win.pos}`,
+                  `${tool ? `tool ${cut(tool, 20)} \u00b7 ` : ""}${expanded ? "expanded" : "transcript"} \u00b7 ${follow ? "following end" : `+${viewTop} from end`}${win.pos}`,
                   bw,
                 ),
-                ...win.body.map((l) => pad(cut(l, bw), bw)),
+                // viewLines already wrapped to the pane width, and a raw-length cut would chop the color codes
+                ...win.body.map((l) => pad(l, bw)),
               ];
               const position = `${index + 1}/${jobs.length}`;
               const legend =
                 draft !== undefined
                   ? ` ${theme.fg("accent", draftMode)} ${cut(draft ?? "", inner - draftMode.length - 24)} \u00b7 Tab steer or follow \u00b7 return send \u00b7 esc cancel`
-                  : ` up/down child \u00b7 K/J or PgUp/PgDn scroll \u00b7 Home top \u00b7 End follow \u00b7 Enter raw \u00b7 s steer \u00b7 i abort \u00b7 k kill \u00b7 q close \u00b7 ${position}`;
+                  : ` up/down child \u00b7 K/J or PgUp/PgDn scroll \u00b7 Home top \u00b7 End follow \u00b7 Enter expand \u00b7 s steer \u00b7 i abort \u00b7 k kill \u00b7 q close \u00b7 ${position}`;
               let note = "\u00b7 ended";
               if (draft !== undefined) note = "\u00b7 writing";
               else if (job.status === "running") note = "\u00b7 live";
@@ -3273,7 +3347,7 @@ export default function (pi: ExtensionAPI) {
                 return;
               }
               if (matchesKey(data, "home")) {
-                viewTop = bodyLines(job).length;
+                viewTop = Number.MAX_SAFE_INTEGER; // scrollWindow clamps to the first line
                 follow = false;
                 tui.requestRender();
                 return;
@@ -3285,10 +3359,12 @@ export default function (pi: ExtensionAPI) {
                 return;
               }
               if (matchesKey(data, "return")) {
-                raw = !raw;
+                expanded = !expanded;
+                lastLen = -1; // a re-render is not growth, so the pinned row must not jump
                 tui.requestRender();
                 return;
               }
+
               if (data === "s") {
                 draft = "";
                 draftMode = "steer";

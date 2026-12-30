@@ -148,7 +148,7 @@ async function main() {
   assert.equal(ctx.model.provider, "lan_box", "an idle session is not churned off the model it merely lent out");
   assert.equal(compacted, 0, "nothing of ours was running, so nothing had to be compacted");
   assert.match(since(n1), /auto-released lan_box\/alpha\.m after \d+s unused/, "the human is told, in names not hashes");
-  assert.match(widgets[widgets.length - 1] ?? "", /\u2691 [^·]+ lent \u00b7 \u2690/, `the bar shows the lent-out state: ${widgets[widgets.length - 1]}`);
+  assert.match(widgets[widgets.length - 1] ?? "", /\u2691 [^·]+ lent \u00b7 \u2699/, `the bar shows the lent-out state: ${widgets[widgets.length - 1]}`);
 
   // the peer-side rule, judged from a record shaped exactly like the wire one
   // this half does not need the holder to cooperate at all

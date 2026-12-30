@@ -64,7 +64,7 @@ session disappears at the next poll.
 The common status bar carries the fleet state in one compact line:
 
 ```text
-slice-of-pi: ⛁ 3/5 idle · ⧈ idle · ⚑ gpu1 · ⚐ remote · ⇆ :8790
+slice-of-pi: ⛁ 3/5 idle · ⧈ idle · ⚑ gpu1 · ⚙ remote · ⇆ :8790
 ```
 
 | icon | state | reads |
@@ -72,7 +72,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ idle · ⚑ gpu1 · ⚐ remote · ⇆ :8790
 | `⛁` | fleet | idle servers over total, peers' claims do not count as idle |
 | `⧈` | this box | `idle`, `busy`, `down`, or `n/a` for a cloud or API model, live rather than poll-stale since your own turn or child reads busy at once |
 | `⚑` | lease | the box you hold, `off` when nothing is held, `lent` while an idle lease has lent the box out |
-| `⚐` | delegation | where children may run, `remote`, `local` or `off`, the outline flag so it reads apart from the lease |
+| `⚙` | delegation | where children may run, `remote`, `local` or `off`, the same gear the children view puts on a tool call |
 | `⇆` | announce | your port, or `silent` when the server could not bind |
 | `≡` | queue | your queued work, only while something waits or runs |
 | `↻` | eviction | `migrating`, only while your conversation is being moved off a claimed box, chosen so it cannot be read as the announce arrows |
@@ -81,7 +81,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ idle · ⚑ gpu1 · ⚐ remote · ⇆ :8790
 A parked session appends `parked on <box> · <tag> holds it`, the tag naming the holder, and says nothing else in place of guessing a landing spot.
 
 ```text
-slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚐ remote · ⇆ :8790 · ≡ 2 waiting · ⌖ (2) alt+s
+slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚙ remote · ⇆ :8790 · ≡ 2 waiting · ⌖ (2) alt+s
 ```
 
 ### Commands
@@ -98,7 +98,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚐ remote · ⇆ :8790 · 
 | `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it, the choice is stored in the config file, and a run through `pi-subagents` also shows in their own fleet view |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
-| `/lease children` | the inspector for this session's subagents, `childShortcut` opens it when the native runner is selected, up and down pick a child, K and J scroll, Enter switches to the raw tail, s steers, i aborts, k kills, `children kill <#>` kills by the number the view shows |
+| `/lease children` | the inspector for this session's subagents, `childShortcut` opens it when the native runner is selected, up and down pick a child, K and J scroll and pin, Enter expands, s steers, i aborts, k kills, `children kill <#>` kills by the number the view shows |
 | `/lease status` | every flag, the claim, and the last ranking |
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
@@ -181,13 +181,17 @@ implemented, measured and removed. A capable model delegated on its own with no 
 reads locally, a weak one answered a refusal by writing a very long reply out of recall. Refusing free
 local work to buy GPU time is backwards.
 
-A child's work is watchable while it runs. Every child keeps a session sidecar in scratch space under the
-system temp dir, and `/lease children` opens a framed two-pane panel, centred over the editor with the key
-legend along the bottom, our roster of runs on the left and the output of the selected one on the right.
-Tool calls, results and text appear as each step finishes. Up and down pick a child, K and J scroll,
-PageUp and PageDown page, Home and End jump, Enter switches to the raw stdout tail, s drafts a steering
-message with Tab choosing steer or follow-up, i asks the child to stop its turn, k sends SIGTERM, esc
-closes. Steering and abort reach a child we spawned, since we hold its channel, and a child adopted from
+A child's work is watchable while it runs. A live child streams its own turns over its rpc channel into a
+journal, and every child keeps a session sidecar in scratch space under the system temp dir, so a child we
+adopted or crashed still has a full record. `/lease children` opens a framed two-pane panel, centred over
+the editor with the key legend along the bottom, our roster of runs on the left and the transcript of the
+selected one on the right, laid out the way a pi window lays out its own. User turns are blocks, thinking
+streams in real time and follows the `hideThinkingBlock` setting so a hidden run shows one `Thinking...`
+line, and a tool call is one tinted block that previews ten result lines and says how many more there are.
+Up and down pick a child, K and J scroll and pin what you are reading until you reach the last row again,
+PageUp and PageDown page, Home and End jump, Enter expands thinking and every tool call in place,
+s drafts a steering message with Tab choosing steer or follow-up, i asks
+the child to stop its turn, k sends SIGTERM, esc closes. Steering and abort reach a child we spawned, since we hold its channel, and a child adopted from
 an earlier session says so instead of pretending. The `fleet_subagent` and `fleet_batch` tool calls render
 the same window inline, so a running child's progress is in the session without opening the view.
 

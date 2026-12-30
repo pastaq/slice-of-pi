@@ -187,7 +187,10 @@ cannot be unstored, only rewritten.
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,
   `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_CHILD_WAIT_MS`, `SLICE_OF_PI_LEASE_IDLE_MS`,
-  `SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`.
+  `SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT`, `SLICE_OF_PI_ALLOW_TAILNET_LEASE` and
+  `SLICE_OF_PI_SUBAGENT_ALLOW`. The allowlist env reads `default` or a comma list of `provider/id`, and a
+  suite pins it the way it pins `SLICE_OF_PI_FLEET_KEY`, since its mock fleet is not in a human's saved list.
+  The allowlist gates dispatch only, never eviction, parking or a best-fit landing read.
   `/lease subagent_provider` writes `subagentProvider` back to that file read-modify-write, other keys
   untouched, and an env value beats it. A config number that is not a number falls back to its
   default rather than reaching a timer or a lease, and a `childShortcut` that is not a chord pi can name falls

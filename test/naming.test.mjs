@@ -126,12 +126,13 @@ await commands.lease.handler("set_lease on", ctx);
 assert.ok(entries.some((e) => e.type === `${PKG_ID}-lease`), `flags persist under ${PKG_ID}-lease, wrote ${entries.map((e) => e.type).join(",")}`);
 assert.ok(!entries.some((e) => e.type === `${REMOVED}-lease`), "and never under the dropped spelling");
 
-// the command surface is exactly three commands, the old name and its aliases are gone
+// the command surface is four commands, the removed name and its aliases are gone
 assert.ok(commands.lease, "/lease is registered");
-for (const gone of ["slot", "ownslot", "autolease", "fleet", "subagent"]) {
+for (const gone of ["slot", "ownslot", "autolease", REMOVED, "subagent"]) {
   assert.ok(!(gone in commands), `/${gone} is not a command`);
 }
 assert.ok(commands.models && commands.rank, "/models and /rank stay");
+assert.ok(commands.fleet, "/fleet is registered, it picks the models allowed to run subagents");
 
 // no third spelling survives anywhere in the tree, this is what keeps the removed name out
 const { readFileSync: rd, readdirSync: ls, statSync: st } = await import("node:fs");

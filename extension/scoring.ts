@@ -525,6 +525,7 @@ export interface Candidate {
   warm?: boolean; // the server is already running this conversation's model, its prefix cache is hot
   bench?: BenchEvidence; // measured benchmark evidence, overrides inference on quality and speed when present
   exclude?: string; // why it was ruled out, busy, claimed or unreachable
+  api?: boolean; // an api provider rather than a box, dispatchable but never a landing spot
 }
 
 export interface RankedCandidate extends Candidate {
@@ -900,4 +901,33 @@ export function queueCounts(items: { status: string }[]): { waiting: number; run
     else ended++;
   }
   return { waiting, running, ended };
+}
+
+// subagent allowlist, absent means today's default, fleet hosts enabled and no api provider
+export function subagentAllowed(providerKey: string, allow: string[] | undefined, isFleet: boolean): boolean {
+  if (allow === undefined) return isFleet;
+  return allow.includes(providerKey);
+}
+
+// a config entry is pi's scoped model shape or a plain provider/id string, junk entries drop
+// a value that is not an array leaves the default alone rather than narrowing it by accident
+export function normalizeSubagentAllow(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const e of raw) {
+    if (typeof e === "string") {
+      if (e.includes("/")) out.push(e);
+      continue;
+    }
+    if (typeof e !== "object" || e === null) continue;
+    const o = e as Record<string, unknown>;
+    const pair = isRecordOf(o.model) ? o.model : o;
+    if (typeof pair.provider === "string" && typeof pair.id === "string" && pair.provider && pair.id)
+      out.push(`${pair.provider}/${pair.id}`);
+  }
+  return out;
+}
+
+function isRecordOf(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null;
 }

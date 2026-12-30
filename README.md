@@ -86,7 +86,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚙ remote · ⇆ :8790 · 
 
 ### Commands
 
-`/lease` owns the flags and the queue, `/models` owns selection, `/rank` owns the fleet view.
+`/lease` owns the flags and the queue, `/models` owns selection, `/rank` owns the fleet view, `/fleet` owns the allowlist of models that may run subagents.
 
 | command | effect |
 | --- | --- |
@@ -101,6 +101,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚙ remote · ⇆ :8790 · 
 | `/lease children` | the inspector for this session's subagents, `childShortcut` opens it when the native runner is selected, up and down pick a child, K and J scroll and pin, Enter expands, s steers, i aborts, k kills, `children kill <#>` kills by the number the view shows |
 | `/lease status` | every flag, the claim, and the last ranking |
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
+| `/fleet` | pick which models may run subagents, fleet boxes and api providers alike, Enter toggles, ctrl+a all, ctrl+x none, ctrl+p a whole provider, ctrl+s saves to the config file, esc closes keeping the session copy, and with nothing saved every fleet box stays enabled and no api provider runs a child |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
 | `/bench [model] [--sample]` | measure the current model, or one named, on speed and quality with the versioned suite, tasks drawn from seeded templates so no model can memorize the prompt list, `--sample` adds ten seeded questions each from two public MIT datasets, fails open offline, typed by a human only, quality archived globally per model signature, the weights' name and type, and averaged over the last five runs, speed per box, an unbenchmarked model keeps the inference prior |
 
@@ -211,13 +212,18 @@ cleared at startup.
 { "fleetPortBase": 8790, "fleetPortSpan": 10, "pollMs": 5000, "leaseIdleMins": 30, "fleetProfiles": {} }
 ```
 
-`fleetProfiles` pins per-box quality and throughput when the live read is not enough. `subagentProvider`
+`fleetProfiles` pins per-box quality and throughput when the live read is not enough. `subagentModels`
+lists the models a child may run, plain `provider/id` strings or pi's scoped model shape, and `/fleet`
+writes that key, while an absent key means every fleet box enabled and no api provider, so a child on an
+api model happens only when a human enabled it and pays for the tokens on purpose. `subagentProvider`
 names the runner children go through, and `/lease subagent_provider` writes the choice back to this file,
 so it survives a session. `childShortcut` names the chord that opens the children view, `alt+s` by default,
 and a chord pi cannot name falls back to that default rather than binding nothing. Env overrides are
 `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS`,
-`SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT` and `SLICE_OF_PI_ALLOW_TAILNET_LEASE`, and an
-env value beats the file.
+`SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT`, `SLICE_OF_PI_ALLOW_TAILNET_LEASE` and
+`SLICE_OF_PI_SUBAGENT_ALLOW`, and an env value beats the file. The allowlist env reads `default` for
+today's fleet boxes with no api provider, or a comma list of `provider/id`, and a suite pins it the way it
+pins `SLICE_OF_PI_FLEET_KEY`, since its mock fleet is not in a human's saved list.
 
 `GET /lease` is unauthenticated on the tailnet and publishes session id, version, pid, hostname, model and
 claim. It is how claims resolve across different `models.json` views. A session name and a working

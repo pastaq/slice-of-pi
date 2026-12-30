@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens, getLastAssistantUsage, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { Container, Text, type Component, matchesKey, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Text, type Component, matchesKey, type SettingItem, SettingsList, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
   claimRespected,
@@ -39,6 +39,8 @@ import {
   rankLine,
   rankFormulaText,
   rankTable,
+  subagentAllowed,
+  normalizeSubagentAllow,
   samenessScore,
   fileKey,
   ctxLabel,
@@ -399,6 +401,8 @@ export function loadConfig(): {
   profiles: Record<string, ProfileOverride>;
   allowTailnetLease: boolean;
   tattletale: TattleMode;
+  // models a human allowed to run subagents, absent means fleet hosts only, see subagentAllowed
+  subagentModels?: string[];
 } {
   let cfg: Record<string, unknown> = {};
   for (const file of [`${PKG_ID}.json`]) {
@@ -436,6 +440,14 @@ export function loadConfig(): {
       cfg.allowTailnetLeases === true || ["1", "true", "yes"].includes(String(envOf("ALLOW_TAILNET_LEASE") ?? "").toLowerCase()),
     // tattles about clients hitting fleet servers without slice-of-pi, off all or leased
     tattletale: tattleModeOf(cfg.tattletale),
+    // a suite pins its own fake fleet, so it also pins the allowlist the way SLICE_OF_PI_FLEET_KEY isolates claims,
+    // "default" asks for today's default of every box and no api provider, a comma list of provider/id narrows it
+    subagentModels:
+      envOf("SUBAGENT_ALLOW") === undefined
+        ? normalizeSubagentAllow(cfg.subagentModels)
+        : envOf("SUBAGENT_ALLOW") === "default"
+          ? undefined
+          : normalizeSubagentAllow(String(envOf("SUBAGENT_ALLOW")).split(",")),
   };
 }
 
@@ -563,6 +575,8 @@ export default function (pi: ExtensionAPI) {
   const SUBAGENT_MODES = ["remote", "local", "off"] as const;
   type SubagentMode = (typeof SUBAGENT_MODES)[number];
   let subagentMode: SubagentMode = "remote"; // an entry from before the tri-state starts off, see session_start
+  // which models may run subagents, absent means fleet hosts only, /fleet edits it and ctrl+s saves it
+  let subagentAllow = cfg.subagentModels;
   let legacySubagents = false;
   let tattleMode: TattleMode = cfg.tattletale; // off, all or leased, the config file keeps the choice
   // foreign subagent plugins found at start, native is always in the list
@@ -1615,7 +1629,9 @@ export default function (pi: ExtensionAPI) {
   // RANKING
 
   // every fleet model scored for a task class, with busy, claimed and unreachable ones kept and given a reason so callers can explain
-  function buildCandidates(includeOwn = false): Candidate[] {
+  // gated applies the /fleet allowlist, dispatch reads it gated and conversation landing reads it open,
+  // because the allowlist chooses what a child may run, not where a human's conversation may live
+  function buildCandidates(includeOwn = false, gated = true): Candidate[] {
     const out: Candidate[] = [];
     // sameness is measured against the model this conversation runs on, keeping the same weights or at least quant and family preserves how it behaves
     const curEv = evidenceOf(ctxRef?.model);
@@ -1623,6 +1639,7 @@ export default function (pi: ExtensionAPI) {
     const ownKey = currentKey || (leasingEnabled ? heldKey ?? "" : "");
     for (const m of fleetModelsDeduped()) {
       const key = modelKey(m);
+      const offAllow = gated && !subagentAllowed(`${m.provider}/${m.id}`, subagentAllow, true); // a /fleet decision, kept visible with a reason below
       if (!includeOwn && (key === currentKey || (leasingEnabled && key === heldKey))) continue; // busy running us
       const s = slots.get(identityOf(m.provider));
       const prof = cfg.profiles[key] ?? cfg.profiles[m.provider];
@@ -1643,6 +1660,8 @@ export default function (pi: ExtensionAPI) {
       if (leasingEnabled && heldKey && key === heldKey && !leaseExpired) exclude = "leased to this session, never tasked";
       const claim = leasedByOther(key);
       if (!exclude && claim) exclude = `claimed by ${peerTag(claim)}`;
+      // the allowlist is a human decision, so it outranks a transient state and says why the row cannot be tasked
+      if (offAllow) exclude = "off the /fleet allowlist";
       // evidence order, what the server says it serves through /props, then the id and name in models.json
       // a provider whose /props 401s falls back to names
       const ev = evidenceOf(m);
@@ -1872,7 +1891,11 @@ export default function (pi: ExtensionAPI) {
   // DELEGATION DOCTRINE, so the model reaches for the fleet without being asked
   // the model behind a candidate key, the registry can refresh while a pick is already in flight
   function modelForKey(key: string) {
-    return fleetModelsDeduped().find((m) => modelKey(m) === key);
+    // a cloud key is not a fleet entry, so the registry itself answers when no box carries it
+    return (
+      fleetModelsDeduped().find((m) => modelKey(m) === key) ??
+      (ctxRef?.modelRegistry.getAll() ?? []).find((m: any) => modelKey(m) === key)
+    );
   }
 
   // the key this session stands on, a llama.cpp server holds one model at a time
@@ -1891,11 +1914,35 @@ export default function (pi: ExtensionAPI) {
     return out.map((s) => String(s).toLowerCase());
   }
 
-  // remote excludes this box, local offers nothing but this box, off has no candidates at all
+  // an enabled api model is a dispatchable candidate with no box under it, it never leases, claims or slots anything.
+  // the child's pi process runs on this host and talks to the provider with keys this machine already holds.
+  function apiCandidates(): Candidate[] {
+    const all = (ctxRef?.modelRegistry.getAll() ?? []) as any[];
+    const curEv = evidenceOf(ctxRef?.model);
+    const out: Candidate[] = [];
+    for (const m of all) {
+      if (isFleetHost(m.baseUrl)) continue; // boxes ride buildCandidates, which honors the allowlist there
+      if (!subagentAllowed(`${m.provider}/${m.id}`, subagentAllow, false)) continue;
+      out.push({
+        key: modelKey(m),
+        label: `${m.provider}/${m.name ?? m.id}`,
+        provider: m.provider,
+        modelProfile: parseModelProfile(`${m.id} ${m.name ?? ""}`),
+        kind: "remote",
+        api: true,
+        nCtx: typeof m.contextWindow === "number" ? m.contextWindow : null,
+        same: samenessScore(curEv, evidenceOf(m)),
+      });
+    }
+    return out;
+  }
+
+  // remote excludes this box but reaches api providers, local offers nothing but this box, off has no candidates at all
   function candidatesFor(mode: SubagentMode): Candidate[] {
     if (mode === "off") return [];
     const all = buildCandidates(mode === "local");
-    return mode === "local" ? all.filter((c) => c.key === ownModelKey()) : all;
+    if (mode === "local") return all.filter((c) => c.key === ownModelKey());
+    return [...all, ...apiCandidates()];
   }
 
   // the slots a child could actually land on now, exclusions stay out so no path offers a busy or claimed box
@@ -2088,7 +2135,8 @@ export default function (pi: ExtensionAPI) {
   function migrationTarget(fromKey: string): { model?: any; ranked: RankedCandidate[] } {
     const ctx = ctxRef;
     if (!ctx) return { ranked: [] };
-    const ranked = rankForFit(buildCandidates(false), "code").filter((c) => c.key !== fromKey);
+    // api providers are dispatchable but never a landing spot, eviction and parking move between boxes only
+    const ranked = rankForFit(buildCandidates(false, false), "code").filter((c) => c.key !== fromKey && !c.api);
     for (const c of ranked) {
       if (c.exclude) continue; // busy, claimed or unreachable is never a landing spot
       const m = ctx.modelRegistry.getAll().find((mm: any) => modelKey(mm) === c.key);
@@ -2333,6 +2381,7 @@ export default function (pi: ExtensionAPI) {
       let why = "unreachable";
       if (c.exclude.includes("claimed by")) why = "leased";
       else if (c.exclude.startsWith("busy")) why = "busy";
+      else if (c.exclude === "off the /fleet allowlist") why = "not allowed";
       reasons.set(why, (reasons.get(why) ?? 0) + 1);
     }
     const parts = [...reasons.entries()].map(([why, n]) => `${n} ${why}`);
@@ -3098,6 +3147,210 @@ export default function (pi: ExtensionAPI) {
   // the children view, one toggle shared by alt+s and /lease children
   let childViewClose: (() => void) | undefined;
 
+  // the subagent allowlist editor, a second gate under pi's own /scoped_models scope.
+  // every model the registry knows is listed, not just our boxes, so a human can enable an api provider and pay per token on purpose.
+  // it borrows the look of pi's Model Configuration dialog, a bordered panel that replaces the text entry,
+  // and the look of its keys, each chord read from the keybinding manager so a rebind in pi reaches us too.
+  // edits apply to this session at once, ctrl+s persists them to the config file.
+  function openFleetSelector(ctx: ExtensionContext): void {
+    if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+      ctx.ui.notify("slice-of-pi: /fleet needs TUI mode, the subagentModels key in the config file edits it directly", "info");
+      return;
+    }
+    void ctx.ui
+      .custom((tui, theme, keybindings, done) => {
+        // the manager stores these chords lowercase, pi spells them capitalized in its own dialogs,
+        // and the manager's matches() is typed against its own keybinding table, so one cast opens both
+        const kb = keybindings as unknown as { matches(data: string, action: string): boolean; getKeys(action: string): string[] };
+        const keyOf = (action: string): string => {
+          const keys = kb.getKeys(action);
+          return keys.length ? keys.map((k) => k.replace(/\b[a-z]/g, (c) => c.toUpperCase())).join("/") : "";
+        };
+        const scoped: any[] = ctx.scopedModels?.length ? (ctx.scopedModels as any[]).map((s) => s.model) : ctx.modelRegistry.getAll();
+        const reps = new Set(dedupeFleet(scoped.filter((m: any) => isFleetHost(m.baseUrl))));
+        type Row = { provKey: string; id: string; name: string; provider: string; tail: string; fleet: boolean };
+        const rows: Row[] = [];
+        for (const m of scoped) {
+          const fleet = isFleetHost(m.baseUrl);
+          if (fleet && !reps.has(m)) continue; // a LAN and tailnet twin folds into one row
+          rows.push({
+            provKey: `${m.provider}/${m.id}`,
+            id: String(m.id),
+            name: String(m.name ?? m.id),
+            provider: m.provider,
+            tail: fleet ? (slots.get(identityOf(m.provider))?.state ?? "not polled") : "api",
+            fleet,
+          });
+        }
+        rows.sort((a, b) => Number(b.fleet) - Number(a.fleet) || a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
+        // absent means today's default, every box enabled and no api provider
+        const sel = new Set(subagentAllow ?? rows.filter((r) => r.fleet).map((r) => r.provKey));
+        const here = `${ctx.model?.provider}/${ctx.model?.id}`;
+        const index0 = rows.findIndex((r) => r.provKey === here);
+        let index = index0 >= 0 ? index0 : 0;
+        let dirty = false;
+        let status = "";
+        let query = "";
+        const filtered = (): Row[] => {
+          const q = query.trim().toLowerCase();
+          if (!q) return rows;
+          return rows.filter((r) => `${r.id} ${r.name} ${r.provider}`.toLowerCase().includes(q));
+        };
+        let closed = false;
+        const close = (): void => {
+          if (closed) return;
+          closed = true;
+          subagentAllow = [...sel]; // the edits ride this session even unsaved, saving makes them permanent
+          done(undefined);
+        };
+        const toggle = (r: Row): void => {
+          status = ""; // a saved notice goes stale the moment the selection moves again
+          if (sel.has(r.provKey)) sel.delete(r.provKey);
+          else sel.add(r.provKey);
+        };
+        const toggleProvider = (r: Row): void => {
+          // any row on means switch the whole provider off, else switch on every row that is still off
+          const anyOn = rows.some((x) => x.provider === r.provider && sel.has(x.provKey));
+          for (const x of rows) if (x.provider === r.provider && sel.has(x.provKey) === anyOn) toggle(x);
+        };
+        const save = (): void => {
+          subagentAllow = [...sel];
+          saveConfigSetting(
+            "subagentModels",
+            [...sel].map((k) => ({ provider: k.slice(0, k.indexOf("/")), id: k.slice(k.indexOf("/") + 1) })),
+          );
+          dirty = false;
+          status = theme.fg("success", "  Subagent selection saved to the config file.");
+        };
+        return {
+          capturesViewportInput: true,
+          render(width: number): string[] {
+            const hr = theme.fg("border", "\u2500".repeat(Math.max(1, width)));
+            const list = filtered();
+            if (index >= list.length) index = Math.max(0, list.length - 1);
+            // pi keeps the cursor mid-list: the window centers on it and stops at the last page
+            const maxVisible = Math.max(4, Math.min(10, rows.length, (tui.terminal.rows ?? 24) - 16));
+            const top = Math.max(0, Math.min(index - Math.floor(maxVisible / 2), list.length - maxVisible));
+            const out: string[] = [hr, ""];
+            out.push(theme.fg("accent", theme.bold("Subagent Configuration")));
+            out.push(theme.fg("muted", `Session-only. ${keyOf("app.models.save")} to save to the config file.`));
+            out.push("");
+            out.push(`  > ${query}`);
+            out.push("");
+            if (list.length === 0) out.push(theme.fg("muted", "  No matching models"));
+            for (const r of list.slice(top, top + maxVisible)) {
+              const cur = list[index]?.provKey === r.provKey;
+              const arrow = cur ? theme.fg("accent", "\u2192 ") : "  ";
+              const mark = sel.has(r.provKey) ? theme.fg("accent", "\u2713 ") : "  ";
+              const idText = cur ? theme.fg("accent", r.id) : r.id;
+              const tail = r.tail === "api" ? theme.fg("muted", " [api]") : theme.fg(r.tail === "idle" ? "muted" : "warning", ` [${r.tail}]`);
+              const where = r.provKey === here ? theme.fg("accent", " \u25c0") : "";
+              out.push(truncateToWidth(`${arrow}${mark}${idText}${theme.fg("muted", ` (${r.name})`)}${tail}${where}`, width, ""));
+            }
+            if (top > 0 || top + maxVisible < list.length) out.push(theme.fg("muted", `  (${index + 1}/${list.length})`));
+            out.push("");
+            out.push(theme.fg("muted", `  Model Name: ${list[index]?.name ?? "none"}`));
+            if (status) out.push(status);
+            out.push("");
+            const on = rows.filter((r) => sel.has(r.provKey)).length;
+            const legend = [
+              `${keyOf("tui.select.confirm")} toggle`,
+              `${keyOf("app.models.enableAll")} all`,
+              `${keyOf("app.models.clearAll")} clear`,
+              `${keyOf("app.models.toggleProvider")} provider`,
+              `${keyOf("app.models.save")} save`,
+              `${on}/${rows.length} enabled`,
+            ];
+            out.push(theme.fg("dim", `  ${legend.join(" \u00b7 ")} `) + (dirty ? theme.fg("warning", "(unsaved)") : ""));
+            out.push(hr);
+            return out;
+          },
+          handleInput(data: string): void {
+            // the chords are read from the manager and never guessed, app.model.cycleForward also answers to ctrl+p
+            // while the editor holds the keyboard, and an idle editor yields it, so a panel that keeps the keyboard wins the key
+            if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
+              const list = filtered();
+              if (list.length === 0) return;
+              const d = kb.matches(data, "tui.select.up") ? -1 : 1;
+              index = Math.min(list.length - 1, Math.max(0, index + d));
+              tui.requestRender();
+              return;
+            }
+            if (kb.matches(data, "app.models.enableAll")) {
+              for (const r of filtered()) if (!sel.has(r.provKey)) toggle(r);
+              dirty = true;
+              tui.requestRender();
+              return;
+            }
+            if (kb.matches(data, "app.models.clearAll")) {
+              for (const r of filtered()) if (sel.has(r.provKey)) toggle(r);
+              dirty = true;
+              tui.requestRender();
+              return;
+            }
+            if (kb.matches(data, "app.models.toggleProvider")) {
+              const r = filtered()[index];
+              if (r) {
+                toggleProvider(r);
+                dirty = true;
+              }
+              tui.requestRender();
+              return;
+            }
+            if (kb.matches(data, "app.models.save")) {
+              save();
+              tui.requestRender();
+              return;
+            }
+            if (kb.matches(data, "tui.select.confirm")) {
+              const r = filtered()[index];
+              if (r) {
+                toggle(r);
+                dirty = true;
+              }
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "ctrl+c")) {
+              if (query) {
+                query = "";
+              } else {
+                close();
+              }
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "escape")) {
+              close();
+              return;
+            }
+            // anything left is typing, a new query moves the cursor to the top row like pi's own search
+            // shortcut: pasted text arrives as one chunk and drops, single keystrokes filter the list
+            const prev = query;
+            if (matchesKey(data, "backspace")) query = query.slice(0, -1);
+            else if (data.length === 1 && data >= " " && data !== "\x7f") query += data;
+            if (query !== prev && query) index = 0;
+            tui.requestRender();
+          },
+          invalidate(): void {},
+          dispose(): void {
+            close();
+          },
+        };
+      })
+      .catch(() => {});
+  }
+
+  // /fleet picks which models may run subagents, every model the registry knows and not only the fleet boxes.
+  // The same picker pi uses for scoped models, aimed at a smaller question, what is allowed to work on your behalf.
+  pi.registerCommand("fleet", {
+    description: "Choose the subagent allowlist. Enter toggles, ctrl+a all, ctrl+x none, ctrl+p provider, ctrl+s saves to the config file, esc closes with the session copy kept.",
+    handler: async (_args, ctx) => {
+      ctxRef = ctx;
+      openFleetSelector(ctx);
+    },
+  });
+
   function toggleChildView(ctx: ExtensionContext): void {
     if (childViewClose) {
       childViewClose();
@@ -3542,7 +3795,7 @@ export default function (pi: ExtensionAPI) {
       lines.push("leases: only boxes reachable on the LAN/loopback can be claimed; a VPN-only box cannot be leased from here");
       // where a live conversation would land if it moved, fit of window capacity and how close the weights are
       // availability is the gate, so this never suggests a busy box
-      const fitAll = rankForFit(buildCandidates(false), "code");
+      const fitAll = rankForFit(buildCandidates(false, false), "code");
       const fitBest = fitAll.find((r) => !r.exclude);
       lines.push(`best fit for this conversation to live on: ${fitBest ? rankLine(fitBest) : "nothing free"}`);
       if (fitBest) {
@@ -4787,7 +5040,7 @@ ${r.text}`,
       lines.push(...rankSection(klass, 12, true));
       // where this conversation would land if it had to move, by eviction or a manual /models move, ranked by fit of capacity, sameness and quality
       // availability is the gate, so an idle weaker box outranks a busy perfect one
-      const fitRanked = rankForFit(buildCandidates(false), "code");
+      const fitRanked = rankForFit(buildCandidates(false, false), "code");
       lines.push("best fit for THIS conversation to live on (fit = capacity + sameness + quality; idle before busy):");
       lines.push(...rankTable(fitRanked, 8, true).map((l) => `  ${l}`));
       lastRank = { at: Date.now(), trigger: text ? `"/rank ${text}"` : "/rank", klass, best: rankCandidates(buildCandidates(true), klass)[0] };

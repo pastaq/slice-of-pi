@@ -25,6 +25,7 @@ export function stubTailscale(statusJson, { exitCode = 0 } = {}) {
 // a fleetKey in the operator's own settings would make every mock claim in these suites unattributable, so
 // an integration suite pins the key unless it chooses one, which is what identity.test does further down
 process.env.SLICE_OF_PI_FLEET_KEY ??= "";
+process.env.SLICE_OF_PI_SUBAGENT_ALLOW ??= "default";
 
 // a peer session that announces on a fixed port, rec is read per request so a test can move the claim
 export function foreignAnnounce(port, rec) {

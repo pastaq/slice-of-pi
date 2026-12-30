@@ -30,6 +30,8 @@ import {
   fleetDecodeCeiling,
   rankFormulaText,
   rankTable,
+  subagentAllowed,
+  normalizeSubagentAllow,
   hostKind,
   isSelfRecord,
   LEASE_IDLE_CHOICES_MIN,
@@ -490,6 +492,23 @@ assert.deepEqual(graceKeys(graced, () => true, 2_000, 1_000), ["srv-a/m"], "the 
   assert.ok(table[2].includes("EXCLUDED: busy 1/1") && table[2].trimStart().startsWith("-"), `the excluded row keeps its reason: ${table[2]}`);
   assert.ok(table[1].includes("100") && table[1].includes("230"), `speed lands as plain tok/s numbers: ${table[1]}`);
   assert.ok(rankFormulaText("code").includes("60% quality") && rankFormulaText("code").includes("35% locality"), "the title states the real weights, straight from the live tables");
+}
+
+// the subagent allowlist, absent means today's default of fleet hosts only and no api provider
+{
+  assert.equal(subagentAllowed("srv-a/M", undefined, true), true, "absent keeps a fleet box enabled");
+  assert.equal(subagentAllowed("openai/gpt-x", undefined, false), false, "absent leaves an api provider disabled");
+  assert.equal(subagentAllowed("openai/gpt-x", ["openai/gpt-x"], false), true, "an explicit list enables the api row");
+  assert.equal(subagentAllowed("srv-a/M", ["openai/gpt-x"], true), false, "a list that names nothing else closes the box");
+  assert.equal(subagentAllowed("srv-a/M", [], true), false, "an empty list means no subagent at all, even a fleet box");
+  assert.deepEqual(normalizeSubagentAllow(undefined), undefined, "absent config leaves the default alone");
+  assert.deepEqual(normalizeSubagentAllow("openai/gpt-x"), undefined, "a value that is not an array never narrows the default");
+  assert.deepEqual(
+    normalizeSubagentAllow(["srv-a/M", { model: { provider: "openai", id: "gpt-x" } }, { provider: "cerebro", id: "M" }, 7, "noslash", {}]),
+    ["srv-a/M", "openai/gpt-x", "cerebro/M"],
+    "plain pairs and pi's scoped model shape both read, junk drops",
+  );
+  assert.deepEqual(normalizeSubagentAllow([]), [], "an explicit empty list survives as empty");
 }
 
 console.log("score.test.mjs: all assertions passed");

@@ -102,6 +102,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚐ remote · ⇆ :8790 · 
 | `/lease status` | every flag, the claim, and the last ranking |
 | `/models`, `/models <provider/model>` | picker, or select without the picker |
 | `/rank [task text]` | one row per physical server with slots, context window, measured throughput, lease scope and claims, then candidates ranked for a subagent and for this conversation |
+| `/bench [model] [--sample]` | measure the current model, or one named, on speed and quality with the versioned suite, tasks drawn from seeded templates so no model can memorize the prompt list, `--sample` adds ten seeded questions each from two public MIT datasets, fails open offline, typed by a human only, quality archived globally per model signature, the weights' name and type, and averaged over the last five runs, speed per box, an unbenchmarked model keeps the inference prior |
 
 The tools the model sees are `fleet_subagent` for one step, `fleet_batch` for 1 to 8 independent tasks in
 one call, `fleet_steer` to correct a running child, `fleet_status` for what is free right now, and

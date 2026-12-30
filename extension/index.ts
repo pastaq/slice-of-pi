@@ -9,13 +9,13 @@
 
 import { spawn, execFile } from "node:child_process";
 import { hostname, homedir, tmpdir } from "node:os";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import http from "node:http";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens, getLastAssistantUsage, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { Container, type Component, matchesKey, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Text, type Component, matchesKey, type SettingItem, SettingsList, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import {
   claimRespected,
@@ -24,6 +24,7 @@ import {
   classifyTaskText,
   dedupeFleet as dedupeFleetPure,
   fingerprintProps,
+  type BenchEvidence,
   foreignActivity,
   graceKeys,
   groupProviders,
@@ -36,7 +37,10 @@ import {
   rankCandidates,
   rankForFit,
   rankLine,
+  rankFormulaText,
+  rankTable,
   samenessScore,
+  fileKey,
   ctxLabel,
   queueCounts,
   saneName,
@@ -52,6 +56,26 @@ import {
   type ServerIdentityInput,
   type TaskClass,
 } from "./scoring.ts";
+import {
+  SUITE_VERSION,
+  appendQualityRun,
+  makeSuite,
+  modelIdentityOf,
+  parseGsm8kRow,
+  parseMmluRow,
+  type BenchTask,
+  aggregateQuality,
+  benchEvidenceOf,
+  benchFailureReason,
+  rngOf,
+  digestOf,
+  parseSseCompletion,
+  qualityPathOf,
+  scoreResponses,
+  speedPathOf,
+  type QualityRecord,
+  type SpeedRecord,
+} from "./bench.ts";
 import {
   childBodyLines,
   clip,
@@ -971,6 +995,12 @@ export default function (pi: ExtensionAPI) {
         tattleToks.delete(id);
         continue;
       }
+      // a bench run is our own deliberate traffic on the leased box, not a foreign client
+      if (benchRunning && leasedServer !== null && id === leasedServer) {
+        tattled.delete(id);
+        tattlePending.delete(id);
+        continue;
+      }
       const toks = metrics.get(id)?.toks;
       const prevToks = tattleToks.get(id);
       if (toks !== undefined) tattleToks.set(id, toks);
@@ -1331,6 +1361,235 @@ export default function (pi: ExtensionAPI) {
     return tps;
   }
 
+  // BENCHMARK
+  // /bench measures the leased model on speed and quality, typed by a human and never automatic
+  // quality archives globally per model signature, identical weights score once for the whole fleet
+  // speed archives per box and is measured fresh every run, a hardware change needs a re-bench
+  // the suite is version controlled, an archived run only counts while its suite version matches
+  const benchDir = join(homedir(), ".pi/agent", PKG_ID, "bench");
+  const BENCH_REQUEST_TIMEOUT_MS = 120_000;
+  // a 200 line probe stream is tens of kilobytes, far beyond the fleet JSON body cap
+  const BENCH_BODY_CAP = 4_194_304;
+  let benchRunning = false; // our own bench traffic on the leased box is not a foreign client
+  const benchStatusKey = `${PKG_ID}-bench`; // its own status key, the main bar keeps drawing underneath
+  // the probe asks for long verbatim output so decode runs long enough to time honestly
+  const BENCH_PROBE_PROMPT = "Repeat the word fleet over and over, one word per line, until you have written 200 lines. Write nothing else.";
+  const BENCH_PROBE_TOKENS = 280;
+
+  const benchReads = new Map<string, { mtimeMs: number; rec: unknown }>(); // parsed archive keyed by mtime, reads ride every poll
+
+  function readBenchRecord<T>(file: string): T | null {
+    try {
+      const st = statSync(file);
+      const hit = benchReads.get(file);
+      if (hit && hit.mtimeMs === st.mtimeMs) return hit.rec as T;
+      const j = parseJson(readFileSync(file, "utf8"));
+      const rec = j && typeof j === "object" && !Array.isArray(j) ? (j as T) : null;
+      benchReads.set(file, { mtimeMs: st.mtimeMs, rec });
+      return rec;
+    } catch {
+      return null; // no archive for this model or box, the ranker falls through to inference
+    }
+  }
+
+  // the model signature, the served weights' name and type only, so the same GGUF benched on any
+  // box folds into one quality archive, and raw paths stay out of file names through the digest
+  function benchSig(ev: ServerEvidence | null): string | null {
+    return ev?.modelPath ? digestOf(modelIdentityOf(ev.modelPath, ev.ftype)) : null;
+  }
+
+  function benchEvidenceFor(serverId: string, ev: ServerEvidence | null): BenchEvidence | undefined {
+    const sig = benchSig(ev);
+    if (!sig) return undefined;
+    const e = benchEvidenceOf(
+      readBenchRecord<QualityRecord>(qualityPathOf(benchDir, sig)),
+      readBenchRecord<SpeedRecord>(speedPathOf(benchDir, serverId, sig)),
+    );
+    return Object.keys(e).length ? e : undefined;
+  }
+
+  // one streamed chat completion, cache_prompt false so the probe pays a real prefill on this box
+  async function benchCompletion(baseUrl: string, apiKey: string | undefined, prompt: string, maxTokens: number): Promise<{ text: string; tps: number | null; prefillTps: number | null }> {
+    const root = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (apiKey && apiKey !== "none") headers.authorization = `Bearer ${apiKey}`;
+    const res = await fetch(`${root}/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      // temperature 0 for determinism, reasoning off so the answer lands in content and thinking
+      // tokens cannot eat the suite budget, template kwargs are ignored by templates that lack them
+      body: JSON.stringify({ messages: [{ role: "user", content: prompt }], max_tokens: maxTokens, temperature: 0, stream: true, cache_prompt: false, reasoning: false, chat_template_kwargs: { thinking: false, enable_thinking: false } }),
+      signal: AbortSignal.timeout(BENCH_REQUEST_TIMEOUT_MS),
+    });
+    const body = await fleetText(res, BENCH_BODY_CAP);
+    // a missing body always carries a reason to report, either a failed request or a build larger than the cap
+    if (body === null) throw new Error(benchFailureReason(res.status, res.ok, null) ?? "bench request returned no body");
+    return parseSseCompletion(body);
+  }
+
+  // a seeded sample of two objective public suites, MIT licensed, scored exactly like the built-in tasks
+  // these prompts live in training corpora, so a sample run measures recall as well as reasoning,
+  // which is why the archive records the sample count and the flag stays opt in
+  async function benchPublicSamples(rng: () => number): Promise<BenchTask[]> {
+    const wanted = [
+      { dataset: "openai/gsm8k", config: "main", split: "test", n: 10, parse: parseGsm8kRow },
+      { dataset: "cais/mmlu", config: "global_facts", split: "test", n: 10, parse: parseMmluRow },
+    ];
+    const out: BenchTask[] = [];
+    for (const w of wanted) {
+      try {
+        const infoRes = await fetch(`https://datasets-server.huggingface.co/info?dataset=${encodeURIComponent(w.dataset)}`, { signal: AbortSignal.timeout(BENCH_REQUEST_TIMEOUT_MS) });
+        const info = parseJson(await fleetText(infoRes, BENCH_BODY_CAP)) as any;
+        const total = Number(info?.dataset_info?.[w.config]?.splits?.[w.split]?.num_examples);
+        if (!Number.isFinite(total) || total <= 0) continue;
+        const offset = Math.floor(rng() * Math.max(1, total - w.n));
+        const url = `https://datasets-server.huggingface.co/rows?dataset=${encodeURIComponent(w.dataset)}&config=${w.config}&split=${w.split}&offset=${offset}&length=${w.n}`;
+        const rowsRes = await fetch(url, { signal: AbortSignal.timeout(BENCH_REQUEST_TIMEOUT_MS) });
+        const rows = parseJson(await fleetText(rowsRes, BENCH_BODY_CAP)) as any;
+        if (!Array.isArray(rows?.rows)) continue;
+        rows.rows.forEach((entry: any, i: number) => {
+          const t = w.parse(entry?.row, offset + i);
+          if (t) out.push(t);
+        });
+      } catch {
+        // an unreachable public server adds nothing, the built-in suite still scores
+      }
+    }
+    return out;
+  }
+
+  // one bench line in the footer, its own key so the main bar keeps drawing underneath
+  function benchStatus(text: string | undefined): void {
+    try {
+      if (typeof ctxRef?.ui.setStatus === "function") ctxRef.ui.setStatus(benchStatusKey, text === undefined ? undefined : `slice-of-pi: ${text}`);
+    } catch {
+      /* a stale ctx at the end of a run is nothing to report */
+    }
+  }
+
+  // a fresh read of /slots on the address that answers this box's polls, so a tailnet-only box is judged
+  // by the same live truth a poll sees rather than whatever the cache held, fail open on a failed probe
+  async function benchLiveBusy(target: { baseUrl: string }, apiKey: string | undefined): Promise<boolean | null> {
+    try {
+      const headers: Record<string, string> = apiKey && apiKey !== "none" ? { authorization: `Bearer ${apiKey}` } : {};
+      const res = await fetch(slotsUrl(target.baseUrl), { headers, signal: AbortSignal.timeout(SLOTS_TIMEOUT_MS) });
+      const data = parseJson(await fleetText(res));
+      if (!Array.isArray(data)) return null;
+      return data.some((s: any) => s?.is_processing);
+    } catch {
+      return null;
+    }
+  }
+
+  // runs detached from the command handler, so the session keeps prompting while the suite works,
+  // progress rides the footer and every finished run lands as a durable transcript entry
+  async function runBench(ctx: ExtensionCommandContext, model: Model, wantSample: boolean): Promise<void> {
+    const serverId = identityOf(model.provider);
+    const st = slots.get(serverId);
+    // our own server reads busy because we are generating on it, which is no reason to refuse a bench of our own model between turns
+    const ownKey = ctx.model ? modelKey(ctx.model) : leasingEnabled ? heldKey : undefined;
+    const ours = Boolean(ownKey) && ownKey === `${serverId}/${model.id}`;
+    if (st && st.state === "busy" && !(ours && !ourTurnActive() && childKeys.size === 0)) {
+      ctx.ui.notify("bench needs the box idle, clean numbers cannot share a slot", "warning");
+      return;
+    }
+    // the address that answers polls is the one we talk to, so a tailnet-only box benches over the tailnet
+    const variants = fleetGroups().get(serverId) ?? [];
+    const target = (st?.via ? variants.find((v) => v.provider === st.via) : undefined) ?? variants.find((v) => v.model.id === model.id) ?? variants[0];
+    if (!target?.baseUrl) {
+      ctx.ui.notify("bench found no address for that server, run /rank to check it", "error");
+      return;
+    }
+    let apiKey: string | undefined;
+    try {
+      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(target.model);
+      apiKey = auth?.ok ? auth.apiKey : undefined;
+    } catch {
+      /* unauthenticated server, headers stay bare */
+    }
+    const liveBusy = await benchLiveBusy(target, apiKey);
+    if (liveBusy === true && !(ours && !ourTurnActive() && childKeys.size === 0)) {
+      ctx.ui.notify("bench needs the box idle, a job is running on it right now", "warning");
+      return;
+    }
+    // templates draw from a per-run seed, so no model can score by having memorized a fixed prompt list
+    const seed = Date.now() % 0x7fffffff;
+    const tasks = makeSuite(seed);
+    let samples = 0;
+    if (wantSample) {
+      const got = await benchPublicSamples(rngOf(seed ^ 0x5f3759df));
+      tasks.push(...got);
+      samples = got.length;
+      if (!samples) ctx.ui.notify("bench could not reach the public dataset server, scoring the built-in suite only", "warning");
+    }
+    const benchName = displayKey(modelKey(model)) ?? displayKey(`${serverId}/${model.id}`);
+    ctx.ui.notify(`bench started on ${benchName}, ${tasks.length + 1} runs${samples ? ` including ${samples} public samples` : ""}, the footer tracks it and the session stays usable`, "info");
+    const responses: Record<string, string> = {};
+    let probe: { text: string; tps: number | null; prefillTps: number | null };
+    benchRunning = true;
+    let done = 0;
+    const total = tasks.length + 2; // warmup and the speed probe included
+    const tick = (): void => benchStatus(`bench ${benchName} ${++done}/${total}`);
+    try {
+      // one short warmup so first-request costs never land in the probe
+      await benchCompletion(target.baseUrl, apiKey, tasks[0].prompt, 8);
+      tick();
+      for (const t of tasks) {
+        responses[t.id] = (await benchCompletion(target.baseUrl, apiKey, t.prompt, t.maxTokens)).text;
+        tick();
+      }
+      probe = await benchCompletion(target.baseUrl, apiKey, BENCH_PROBE_PROMPT, BENCH_PROBE_TOKENS);
+      tick();
+    } catch (e) {
+      ctx.ui.notify(`bench aborted, ${e instanceof Error ? e.message : String(e)}`, "error");
+      return;
+    } finally {
+      benchRunning = false;
+      benchStatus(undefined);
+    }
+    const scores = scoreResponses(tasks, responses);
+    // an all zero suite across every class means the server did not answer the suite at all,
+    // archiving that would poison the model's global quality score, so it is a failed run instead
+    if (scores.every((s) => s.score === 0)) {
+      ctx.ui.notify("bench scored zero on every task, nothing archived, the server did not answer the suite", "error");
+      return;
+    }
+    const ev = evidenceOf({ provider: target.provider, id: target.model?.id, name: target.model?.name });
+    const sig = benchSig(ev);
+    if (!sig) {
+      ctx.ui.notify("bench could not fingerprint the served model, nothing archived", "error");
+      return;
+    }
+    const at = Date.now();
+    const byClass: Partial<Record<import("./scoring.ts").TaskClass, number>> = {};
+    for (const cls of [...new Set(scores.map((s) => s.class))]) {
+      const q = aggregateQuality(scores, cls);
+      if (q !== undefined) byClass[cls] = q;
+    }
+    // reruns average into the archive instead of overwriting it, suite noise shrinks with every run
+    const qualityPath = qualityPathOf(benchDir, sig);
+    const quality = appendQualityRun(readBenchRecord<QualityRecord>(qualityPath), { at, quality: byClass, seed, sample: samples }, SUITE_VERSION);
+    quality.sig = sig;
+    const speed: SpeedRecord = { sig, serverId, at, tps: probe.tps, prefillTps: probe.prefillTps };
+    try {
+      mkdirSync(benchDir, { recursive: true });
+      writeJsonAtomic(qualityPath, JSON.stringify(quality));
+      writeJsonAtomic(speedPathOf(benchDir, serverId, sig), JSON.stringify(speed));
+      benchReads.delete(qualityPath);
+      benchReads.delete(speedPathOf(benchDir, serverId, sig));
+    } catch {
+      ctx.ui.notify("bench could not write its archive, the run is lost", "error");
+      return;
+    }
+    const qBits = Object.entries(quality.quality).map(([c, v]) => `${c} ${(v as number).toFixed(1)}`).join(" ");
+    const sBits = [speed.tps ? `decode ${Math.round(speed.tps)} tok/s` : "", speed.prefillTps ? `prefill ${Math.round(speed.prefillTps)} tok/s` : ""].filter(Boolean).join(", ");
+    const summary = `${benchName}: ${qBits}${sBits ? ` | ${sBits}` : ""} | archived`;
+    // the entry persists in the transcript, one block per run surviving reload and scrollback,
+    // the notice is the same words as a toast, a transient echo rather than the record
+    pi.appendEntry(entryType("bench"), { at, name: benchName, suite: SUITE_VERSION, summary });
+    ctx.ui.notify(`bench ${summary}`, "info");
+  }
+
   // RANKING
 
   // every fleet model scored for a task class, with busy, claimed and unreachable ones kept and given a reason so callers can explain
@@ -1377,6 +1636,8 @@ export default function (pi: ExtensionAPI) {
       out.push({
         key,
         label: displayKey(key),
+        // a box already running this conversation's model has a hot prefix cache
+        warm: Boolean(curEv && ev && fileKey(curEv) && fileKey(curEv) === fileKey(ev)),
         provider: m.provider,
         own: isOwn,
         modelProfile,
@@ -1386,6 +1647,7 @@ export default function (pi: ExtensionAPI) {
         measuredPrefillTps: prof?.prefillTps ?? s?.prefillTps ?? null,
         nCtx,
         same: samenessScore(curEv, ev),
+        bench: benchEvidenceFor(identityOf(m.provider), ev),
         exclude,
       });
     }
@@ -1394,13 +1656,7 @@ export default function (pi: ExtensionAPI) {
 
   function rankSection(cls: TaskClass, limit = 8, includeOwn = false): string[] {
     const ranked = rankCandidates(buildCandidates(includeOwn), cls);
-    const usable = ranked.filter((r) => !r.exclude);
-    const lines = [`ranked for task class "${cls}" (perf for that class + locality, 0-100):`];
-    for (const r of ranked.slice(0, limit)) {
-      const rank = usable.includes(r) ? `#${usable.indexOf(r) + 1}` : " -";
-      lines.push(`  ${rank} ${rankLine(r)}`);
-    }
-    return lines;
+    return [`ranked for task class "${cls}", ${rankFormulaText(cls)}, * live poll, ~ size estimate:`, ...rankTable(ranked, limit).map((l) => `  ${l}`)];
   }
 
   // LEASE VIEWS
@@ -4247,6 +4503,36 @@ ${r.text}`,
     }
   }
 
+  // durable history blocks need an entry renderer, guard it the way the footer guards setStatus
+  if (typeof pi.registerEntryRenderer === "function") {
+    pi.registerEntryRenderer(entryType("bench"), (entry, _options, theme) => {
+      const data = entry.data as { at: number; name: string; suite: string; summary: string } | undefined;
+      if (!data?.summary) return undefined;
+      const when = new Date(data.at ?? 0).toISOString().slice(0, 16).replace("T", " ");
+      return new Text(`${theme.fg("accent", "bench")} ${theme.fg("dim", `v${data.suite} \u00b7 ${when}`)}\n${data.summary}`, 1, 0);
+    });
+  }
+
+  pi.registerCommand("bench", {
+    description: "Benchmark the current model, or one named, on speed and quality, human triggered only, runs in the background, results persist in history. Usage: /bench [model] [--sample]",
+    handler: async (args, ctx) => {
+      ctxRef = ctx;
+      if (benchRunning) {
+        ctx.ui.notify("bench already running, the footer tracks it", "warning");
+        return;
+      }
+      const rest = args.trim().replace(/(?:^|\s)--sample(?=\s|$)/, "").trim();
+      const model = rest ? resolveModelRef(rest, ctx) ?? ctx.model : ctx.model;
+      if (!model) {
+        ctx.ui.notify("bench: no model selected", "warning");
+        return;
+      }
+      // detached on purpose, an awaited minutes-long run would hold the command context and freeze the session
+      const wantSample = /(?:^|\s)--sample(?=\s|$)/.test(args.trim());
+      void runBench(ctx, model, wantSample).catch(() => undefined);
+    },
+  });
+
   pi.registerCommand("models", {
     description: "Pick a fleet model — claimed elsewhere is red and cannot be selected. Or name one: /models <provider/model>",
     handler: async (args, ctx) => {
@@ -4426,11 +4712,8 @@ ${r.text}`,
       // where this conversation would land if it had to move, by eviction or a manual /models move, ranked by fit of capacity, sameness and quality
       // availability is the gate, so an idle weaker box outranks a busy perfect one
       const fitRanked = rankForFit(buildCandidates(false), "code");
-      const fitUsable = fitRanked.filter((r) => !r.exclude);
       lines.push("best fit for THIS conversation to live on (fit = capacity + sameness + quality; idle before busy):");
-      lines.push(
-        ...fitRanked.slice(0, 8).map((r) => `  ${r.exclude ? " -" : `#${fitUsable.indexOf(r) + 1}`} ${rankLine(r)}`),
-      );
+      lines.push(...rankTable(fitRanked, 8, true).map((l) => `  ${l}`));
       lastRank = { at: Date.now(), trigger: text ? `"/rank ${text}"` : "/rank", klass, best: rankCandidates(buildCandidates(true), klass)[0] };
       ctx.ui.notify(lines.join("\n"), "info");
     },

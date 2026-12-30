@@ -80,7 +80,7 @@ cannot be unstored, only rewritten.
 - Match established naming. Identity ids are `srv-<hash>`, lease keys are `<identity>/<model id>`, the address
   a poll answered through is the variant provider, the entry shown to the human is the canonical provider, and
   config keys are camelCase in `slice-of-pi.json`.
-- Every behaviour change gains a case in the matching suite. Nine suites plus leakcheck are the gate.
+- Every behaviour change gains a case in the matching suite. Ten suites plus leakcheck are the gate.
 
 ## Invariants that must not break
 
@@ -118,6 +118,7 @@ cannot be unstored, only rewritten.
   compaction means nothing further to fit, so a session that was just compacted is never summarised twice.
 - A fleet with no free box parks the session where it is, with no compaction, migration or claim, retries every
   poll, and moves when a box frees. Cloud and API models are never landing spots.
+- Bench is evidence, never a task. `/bench` runs only in an interactive session against the current model or one named, over whichever address answers that box's polls, so a tailnet-only box benches too, and a live `/slots` read must find the target idle, the command returns at once and the suite works in the background, progress rides the footer under its own status key, and every finished run lands as a durable transcript entry that survives reload and scrollback, it is not a tool so no child can take it, and it never starts itself. Quality archives globally per model signature, which is the served weights' file name and type, never the path or box settings, so the same GGUF benched on any box folds into one archive. The archive keeps up to five runs newest first and scores their mean, so reruns average out suite noise, and a run that scored zero everywhere is recorded but never averaged. Scores count only while the suite major and minor match, a patch bump keeps an archive comparable, speed is per box and re-measured every run, and an unbenchmarked model falls to the inference prior rather than a gate. Decode speed ranks relative to the fleet's fastest measured box, that box scores 10.0 and every other lands as a percentage of it, so a 3x gap moves the score instead of saturating; with no measurements anywhere the size-based estimate still rules.
 - Nothing spawns on its own. The three spawn paths are `fleet_subagent`, `fleet_batch`, and `/lease dispatch`
   when a human types, and the queue self-starts queued work when a slot frees without ever inventing a task.
 - A child outlives a reload. Every spawn writes a manifest beside its sidecar in scratch space, the owner
@@ -171,15 +172,16 @@ cannot be unstored, only rewritten.
 |---|---|
 | `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, the fleet tools, and the startup notice naming discovered subagent providers |
 | `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
+| `extension/bench.ts` | the benchmark suite with `SUITE_VERSION`, deterministic checkers, the sse timing parse and archive identity, pure |
 | `extension/transcript.ts` | the children view, sidecar transcript parsing and body lines, pure |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
-| `test/` | nine suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
+| `test/` | ten suites, `run.mjs` gives each a child process with a bounded timeout, `harness.mjs` holds only agreed helpers, and a suite reads this session's announce record only through `readLease(port)` there, so a wire change is one test edit |
 
 ## Commands
 
 - `npm test` runs `test/run.mjs`, one child per suite so an open handle cannot hang the gate silently, then
   leakcheck. `npm pack --dry-run` prints the published file list.
-- One suite is `node --experimental-strip-types test/score.test.mjs`, the rest are `fit`, `park`, `identity`,
+- One suite is `node --experimental-strip-types test/score.test.mjs`, the rest are `bench`, `fit`, `park`, `identity`,
   `leaseidle`, `naming`, `providers`, `transcript` and `smoke` as plain `node test/smoke.mjs`.
 - `timeout 240 pi -p "Reply with exactly: ok"` from a directory using this extension proves the real pi loader
   accepts the change.

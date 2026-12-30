@@ -205,9 +205,9 @@ const sent = [];
   for (const fn of handlers["agent_start"] ?? []) await fn({}, ctx); // our turn starts
   await sleep(1300);
   const oursBusy = await tools.fleet_status.execute("t", {}, undefined, undefined, ctx);
-  const ownLine = oursBusy.content[0].text.split("\n").find((l) => l.includes("lan_box") && l.includes("score"));
+  const ownLine = oursBusy.content[0].text.split("\n").find((l) => /^ +#\d +lan_box/.test(l));
   assert.ok(ownLine && !ownLine.includes("EXCLUDED"), `own slot passes through while our generation holds it:\n${ownLine}`);
-  assert.match(ownLine, /own slot/, "the price of own-slot work is spelled out, not hidden");
+  assert.match(ownLine, /own, queues behind your turn/, "the price of own-slot work is spelled out, not hidden");
   assert.match(oursBusy.content[0].text, /subagents: remote/, "fleet_status reports where subagents may run");
 
   for (const fn of handlers["agent_settled"] ?? []) await fn({ aborted: false }, ctx);
@@ -591,7 +591,10 @@ const sent = [];
   await sleep(2000);
   await commands.rank.handler("", ctx);
   const rankOut = notes[notes.length - 1];
-  assert.match(rankOut, /other_box\/alpha\.m/, `a malformed claim is shown by name: ${rankOut.split("\n").find((l) => l.startsWith("claims"))}`);
+  // the table names the box by host, and the peer's raw fingerprint never reaches the screen,
+  // which is the whole point of the malformed claim, the machine-readable key is resolved away
+  assert.match(rankOut, /other_box/, `the claimed box is shown by name:\n${rankOut}`);
+  assert.ok(!rankOut.includes(fingerprintProps(PROPS_C)), "the published fingerprint stays out of the view");
   const leaky = notes.filter((n) => n.includes("/nix/store") || n.includes("IQ2_S") || n.includes("tool_call"));
   assert.equal(leaky.length, 0, `a peer's fingerprint leaked into user-visible text: ${leaky.slice(0, 2).join(" | ")}`);
   assert.match(rankOut, /EXCLUDED|excluded|other_box/, "and the claim still keys the slot it blocks");

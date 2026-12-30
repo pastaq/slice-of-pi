@@ -11,6 +11,7 @@ const SUITES = process.argv.length > 2
   ? process.argv.slice(2)
   : [
       "score.test.mjs",
+      "bench.test.mjs",
       "fit.test.mjs",
       "park.test.mjs",
       "identity.test.mjs",

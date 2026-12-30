@@ -88,7 +88,7 @@ export function familyTokens(e: ServerEvidence | null | undefined): string[] {
 }
 
 // the file identity, basename without the shard index
-function fileKey(e: ServerEvidence | null | undefined): string {
+export function fileKey(e: ServerEvidence | null | undefined): string {
   if (!e?.modelPath) return "";
   return String(e.modelPath)
     .split("/")
@@ -99,6 +99,9 @@ function fileKey(e: ServerEvidence | null | undefined): string {
 }
 
 // 0..10, how much of the same model two servers serve
+// direction matters, a is the model this conversation runs on and b the landing spot
+// a conversation compacted onto a smaller build loses context and ability, so that stays penalised
+// the other direction is a bigger sibling of the same family, which keeps everything and adds capability, and scores as a near-equivalent box
 export function samenessScore(a: ServerEvidence | null | undefined, b: ServerEvidence | null | undefined): number {
   if (!a || !b) return 5;
   const ka = fileKey(a);
@@ -122,7 +125,13 @@ export function samenessScore(a: ServerEvidence | null | undefined, b: ServerEvi
   if (fam >= 8) {
     const sa = sizeToken(familyTokens(a));
     const sb = sizeToken(familyTokens(b));
-    if (sa && sb && sa !== sb) return sameQuant ? 4 : 2;
+    if (sa && sb && sa !== sb) {
+      // sizeB is total params, so an a3b MoE reads as its total weight class here, not its active set
+      const va = sizeOf(sa);
+      const vb = sizeOf(sb);
+      if (va && vb && vb > va) return sameQuant ? 7 : 5.5; // upgrading to a bigger sibling, behaviour is kept and capability grows
+      return sameQuant ? 4 : 2; // downgrading loses context and ability
+    }
   }
   if (fam >= 8) {
     if (sameQuant) return 9; // two machines serving equivalent weights
@@ -146,6 +155,12 @@ function familyOnly(tokens: string[]): string[] {
   return kept.length ? kept : tokens;
 }
 
+// total params out of a size token like 35b or 8b, the leading number
+function sizeOf(token: string): number | null {
+  const m = token.match(/^(\d+(?:\.\d+)?)b/);
+  return m ? Number(m[1]) : null;
+}
+
 function tokenSameness(ta: string[], tb: string[]): number {
   const setB = new Set(tb);
   const hits = ta.filter((t) => setB.has(t)).length;
@@ -166,20 +181,34 @@ export interface ServerEvidence {
 // the path wins because llama.cpp model_ftype is unreliable on multi-shard GGUFs
 // it has been seen reporting IQ2_S for a file whose path says IQ3KS
 export function profileFromServer(e: ServerEvidence): ModelProfile {
+  // size comes from the id and name in models.json, the served path carries the quant but rarely the param count
   const base = parseModelProfile(e.idOrName ?? "");
   const bpw = bpwOf(e.ftype);
   const bpwQ = bpw === null ? undefined : bpwQuality(bpw);
   const qPath = quantQuality(e.modelPath);
   const qType = quantQuality(e.ftype);
-  let quality = qPath ?? qType ?? bpwQ ?? base.quality;
+  let quant = qPath ?? qType ?? bpwQ;
   // a numeric bpw from /props with no quant name beats a quality guessed from the model name
-  // average them rather than discard the guess, so a name-only hint still pulls the estimate toward the family
-  if (qPath === undefined && qType === undefined && bpwQ !== undefined) quality = clamp((bpwQ + quality) / 2, 0, 10);
-  return { ...base, quality: clamp(quality, 0, 10) };
+  // average it with the name-only guess rather than discard the guess, so the name still pulls the estimate toward the family
+  if (quant === undefined) quant = bpwQ === undefined ? base.quality : clamp((bpwQ + base.quality) / 2, 0, 10);
+  // the capability bump is about size, so it applies to whichever quant source won
+  // dropping it when /props answered let one machine rank 20 points differently depending on whether /props was up
+  const sizeB = base.sizeB;
+  const activeB = base.activeB;
+  if (sizeB) {
+    // total params carry capability, active params only carry speed, so a3b MoEs are not scored as if they were 3b models
+    quant = clamp(quant + Math.max(0, Math.log2(sizeB / 3)) * 1.2, 0, 10);
+  }
+  const effective = activeB ?? sizeB;
+  const speedEst = effective ? clamp(9 - Math.log2(effective / 1) * 1.1, 0, 10) : 5;
+  return { ...base, quality: quant, speedEst };
 }
 
 export function parseModelProfile(idOrName: string): ModelProfile {
-  const s = idOrName.toLowerCase();
+  // size and active params come from the last path segment only
+  // the basename is where a model name and size live, and a directory or prose like "400 prefill" cannot inject a size here
+  const file = (idOrName.split("/").pop() ?? idOrName).toLowerCase();
+  const s = file;
   let quality = 5; // unknown quant, assume mid
   for (const [re, q] of QUALITY_BY_QUANT) {
     if (re.test(s)) {
@@ -187,14 +216,17 @@ export function parseModelProfile(idOrName: string): ModelProfile {
       break;
     }
   }
-  const sizeM = s.match(/(\d+(?:\.\d+)?)b/); // 8b / 80b / 2.5b
   const activeM = s.match(/a(\d+(?:\.\d+)?)b/); // a3b, MoE active params
+  // total size skips the aNNb token, otherwise a 35b-a3b name parses as 3b
+  const sizeM = activeM ? s.replace(activeM[0], " ").match(/(\d+(?:\.\d+)?)b/) : s.match(/(\d+(?:\.\d+)?)b/); // 8b / 80b / 2.5b
   const sizeB = sizeM ? Number(sizeM[1]) : null;
   const activeB = activeM ? Number(activeM[1]) : null;
   const effective = activeB ?? sizeB;
   if (effective) {
     // bump quality for bigger models on a log scale, capped so the quant still dominates
-    quality = Math.min(10, quality + Math.max(0, Math.log2(effective / 3)) * 1.2);
+    // capability is total params, an MoE is not a 3b model because it activates 3b at a time
+    // activeB only feeds the speed estimate below
+    if (sizeB) quality = Math.min(10, quality + Math.max(0, Math.log2(sizeB / 3)) * 1.2);
   }
   // speed estimate from a log-scaled inverse of effective params, unknown gives 5
   const speedEst = effective ? clamp(9 - Math.log2(effective / 1) * 1.1, 0, 10) : 5;
@@ -204,6 +236,30 @@ export function parseModelProfile(idOrName: string): ModelProfile {
 function tpsToScore(tps: number): number {
   // decode tokens per second on a log scale, 2 gives 0, about 4 gives 5, about 16 gives 10, clamped
   return clamp(2 + 3 * Math.log2(Math.max(tps, 0.1) / 2), 0, 10);
+}
+
+// the fastest measured decode box in the fleet is 10, every other box lands as a percentage of it,
+// since an absolute scale saturates near 16 tok/s and cannot tell 35 from 100
+export function relativeDecodeScore(tps: number, fleetTps: number): number {
+  if (!(fleetTps > 0.5) || !(tps > 0)) return 0;
+  return clamp((tps / fleetTps) * 10, 0, 10);
+}
+
+// one candidate's decode evidence, controlled bench numbers win over passive sampling
+export function decodeEvidenceOf(c: { bench?: BenchEvidence; measuredTps?: number | null }): number | null {
+  if (c.bench?.tps && c.bench.tps > 0.5) return c.bench.tps;
+  if (c.measuredTps && c.measuredTps > 0.5) return c.measuredTps;
+  return null;
+}
+
+// the fleet's fastest measured decode, shared by every ranking so one run scores all boxes on one ruler
+export function fleetDecodeCeiling(candidates: { bench?: BenchEvidence; measuredTps?: number | null }[]): number | null {
+  let top = 0;
+  for (const c of candidates) {
+    const t = decodeEvidenceOf(c);
+    if (t && t > top) top = t;
+  }
+  return top > 0.5 ? top : null;
 }
 
 function prefillToScore(tps: number): number {
@@ -409,22 +465,49 @@ export function hostKind(hostname: string): HostKind {
 
 const LOCALITY_BASE: Record<HostKind, number> = { loopback: 100, lan: 92, tailnet: 70, remote: 40 };
 
-export function localityScore(kind: HostKind, rttMs?: number): number {
-  const penalty = rttMs === undefined || rttMs <= 0 ? 0 : Math.min(LOCALITY_BASE[kind] * 0.5, rttMs / 3);
-  return Math.max(0, LOCALITY_BASE[kind] - penalty);
+// a server already running this conversation's model has a hot prefix cache, every turn reuses its prompt processing
+// that is a locality-like advantage of the same order as being on the LAN, and it is the only signal that separates
+// two boxes serving the identical model, since quality, sameness and capacity are then equal
+export const WARM_BONUS = 12;
+
+export function localityScore(kind: HostKind, rttMs?: number, warm?: boolean): number {
+  const base = Math.max(0, LOCALITY_BASE[kind] - (rttMs === undefined || rttMs <= 0 ? 0 : Math.min(LOCALITY_BASE[kind] * 0.5, rttMs / 3)));
+  // warm is an advantage of its own order, it lifts a box toward the top of the scale but never past a loopback box
+  // a cold loopback box is the closest a box can be, and its cache is warm with our own conversation already
+  return Math.min(warm ? 98 : 100, base + (warm ? WARM_BONUS : 0));
 }
 
-export function perfScore(p: ModelProfile, measuredTps: number | null, taskClass: TaskClass, measuredPrefillTps?: number | null): number {
+// benchmark evidence for one candidate, measured by /bench rather than inferred
+// quality is global per model signature and per task class, speed is per box and fresh from the run
+export interface BenchEvidence {
+  qualityByClass?: Partial<Record<TaskClass, number>>; // 0..10 measured quality per task class, global per model signature
+  tps?: number | null; // decode tok/s measured on this box
+  prefillTps?: number | null; // prompt eval tok/s measured on this box
+}
+
+export function perfScore(p: ModelProfile, measuredTps: number | null, taskClass: TaskClass, measuredPrefillTps?: number | null, bench?: BenchEvidence, fleetTps?: number | null): number {
   const w = PERF_WEIGHTS[taskClass];
   // measured decode beats measured prefill beats the size-based estimate
   // prefill tok/s is the throughput pi actually pays on tool-heavy turns
-  const speed = measuredTps && measuredTps > 0.5
-    ? tpsToScore(measuredTps)
-    : measuredPrefillTps && measuredPrefillTps > 10
-      ? prefillToScore(measuredPrefillTps)
-      : p.speedEst;
-  const size = p.sizeB === null ? 5 : clamp(Math.log2(p.sizeB / 1) * 1.4, 0, 10); // capacity proxy
-  return clamp(w.quality * p.quality + w.speed * speed + w.size * size, 0, 10);
+  // evidence hierarchy, the best source wins on each axis
+  // quality is a benchmark score for this task class when one exists, otherwise the quant and size inference
+  // a controlled benchmark measurement is trusted without blending, passive sampling blends with the
+  // estimate because it wobbles with load, then prefill, then the size estimate
+  const quality = bench?.qualityByClass?.[taskClass] ?? p.quality;
+  const decode = bench?.tps && bench.tps > 0.5 ? bench.tps : measuredTps && measuredTps > 0.5 ? measuredTps : null;
+  const speed = decode !== null && fleetTps
+    ? relativeDecodeScore(decode, fleetTps)
+    : decode !== null
+      ? (tpsToScore(decode) + p.speedEst) / 2
+      : bench?.prefillTps && bench.prefillTps > 10
+        ? prefillToScore(bench.prefillTps)
+        : measuredPrefillTps && measuredPrefillTps > 10
+          ? prefillToScore(measuredPrefillTps)
+          : p.speedEst;
+  // the size proxy only adds information when quality itself is inferred, a measured quality already
+  // accounts for what the model is, so a neutral size guess cannot drag a benched score around
+  const size = bench?.qualityByClass?.[taskClass] !== undefined ? quality : p.sizeB === null ? 5 : clamp(Math.log2(p.sizeB / 1) * 1.4, 0, 10);
+  return clamp(w.quality * quality + w.speed * speed + w.size * size, 0, 10);
 }
 
 export interface Candidate {
@@ -438,13 +521,16 @@ export interface Candidate {
   measuredPrefillTps?: number | null; // prefill tok/s from /slots progress deltas
   own?: boolean; // this is the server this conversation is talking on, the own-slot path
   nCtx?: number | null; // context window this server is running per /props
-  same?: number; // 0..10, how close to this conversation's model it serves
+  same?: number; // 0..10 how close to this conversation's model it sees
+  warm?: boolean; // the server is already running this conversation's model, its prefix cache is hot
+  bench?: BenchEvidence; // measured benchmark evidence, overrides inference on quality and speed when present
   exclude?: string; // why it was ruled out, busy, claimed or unreachable
 }
 
 export interface RankedCandidate extends Candidate {
   perf: number;
   locality: number;
+  benchQ?: number; // 0..10 measured quality for the ranked task class, absent when unbenchmarked
   capacity?: number; // 0..10 context-room proxy
   fit?: number; // 0..10, capacity plus sameness plus perf, for migration choices
   score: number; // 0..100
@@ -462,18 +548,27 @@ export function fitScore(
   measuredPrefillTps?: number | null,
   kind: HostKind = "tailnet",
   rttMs?: number,
+  warm?: boolean,
+  bench?: BenchEvidence,
+  fleetTps?: number | null,
 ): { fit: number; capacity: number } {
   const cap = capacityScore(nCtx);
-  const speed =
-    measuredTps && measuredTps > 0.5
-      ? tpsToScore(measuredTps)
-      : measuredPrefillTps && measuredPrefillTps > 10
-        ? prefillToScore(measuredPrefillTps)
-        : p.speedEst;
+  // same evidence hierarchy as perfScore, bench quality and controlled speed win when present
+  const quality = bench?.qualityByClass?.[taskClass] ?? p.quality;
+  const decode = bench?.tps && bench.tps > 0.5 ? bench.tps : measuredTps && measuredTps > 0.5 ? measuredTps : null;
+  const speed = decode !== null && fleetTps
+    ? relativeDecodeScore(decode, fleetTps)
+    : decode !== null
+      ? (tpsToScore(decode) + p.speedEst) / 2
+      : bench?.prefillTps && bench.prefillTps > 10
+        ? prefillToScore(bench.prefillTps)
+        : measuredPrefillTps && measuredPrefillTps > 10
+          ? prefillToScore(measuredPrefillTps)
+          : p.speedEst;
   const sam = same === undefined ? 5 : clamp(same, 0, 10);
-  const loc = localityScore(kind, rttMs) / 10; // 0..100 mapped onto 0..10, the same scale as everything else
+  const loc = localityScore(kind, rttMs, warm) / 10;
   const w = FIT_WEIGHTS;
-  const fit = clamp(w.quality * p.quality + w.sameness * sam + w.capacity * cap + w.speed * speed + w.locality * loc, 0, 10);
+  const fit = clamp(w.quality * quality + w.sameness * sam + w.capacity * cap + w.speed * speed + w.locality * loc, 0, 10);
   return { fit, capacity: cap };
 }
 
@@ -491,14 +586,15 @@ export function isSelfRecord(
 
 export function rankCandidates(candidates: Candidate[], taskClass: TaskClass): RankedCandidate[] {
   const wl = LOCALITY_WEIGHT[taskClass];
+  const fleetTps = fleetDecodeCeiling(candidates);
   return candidates
     .map((c) => {
-      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps);
-      const locality = localityScore(c.kind, c.rttMs);
+      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.bench, fleetTps);
+      const locality = localityScore(c.kind, c.rttMs, c.warm);
       const capacity = capacityScore(c.nCtx);
       // capacity and sameness are shown for fit, but a short subagent prompt does not need a big window
       // the task-class blend stays decisive here
-      return { ...c, perf, locality, capacity, fit: c.same === undefined ? undefined : fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs).fit, score: Math.round((1 - wl) * perf * 10 + wl * locality) };
+      return { ...c, perf, locality, capacity, benchQ: c.bench?.qualityByClass?.[taskClass], fit: c.same === undefined ? undefined : fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs, c.warm, c.bench, fleetTps).fit, score: Math.round((1 - wl) * perf * 10 + wl * locality) };
     })
     .sort(compareRanked); // usable first, then score, then capacity/sameness/name
 }
@@ -515,28 +611,95 @@ export function rankLine(r: RankedCandidate): string {
     `${ctxLabel(r.nCtx)} cap ${r.capacity === undefined ? "-" : r.capacity.toFixed(0)}/10`,
     r.same === undefined ? "" : `same ${r.same.toFixed(0)}/10`,
     `local ${r.locality.toFixed(0)}/100 (${r.kind}${r.rttMs ? `, ${Math.round(r.rttMs)}ms` : ""})`,
-    r.measuredTps
-      ? `measured ${r.measuredTps.toFixed(0)} decode tok/s`
-      : r.measuredPrefillTps
-        ? `measured ${r.measuredPrefillTps.toFixed(0)} prefill tok/s`
-        : `est speed ${r.modelProfile.speedEst.toFixed(0)}/10`,
+    // the speed bit names the source the score actually used, bench first, no stale est beside it
+    r.bench?.tps && r.bench.tps > 0.5
+      ? `bench ${Math.round(r.bench.tps)} decode tok/s on this box`
+      : r.bench?.prefillTps && r.bench.prefillTps > 10
+        ? `bench ${Math.round(r.bench.prefillTps)} prefill tok/s on this box`
+        : r.measuredTps
+        ? `measured ${r.measuredTps.toFixed(0)} decode tok/s`
+        : r.measuredPrefillTps
+          ? `measured ${r.measuredPrefillTps.toFixed(0)} prefill tok/s`
+          : `est speed ${r.modelProfile.speedEst.toFixed(0)}/10`,
     r.own && !r.exclude ? "own slot — queues behind your turn, evicts your prefix cache" : "",
+    r.warm && !r.exclude ? "warm prefix cache, already serving this conversation's model" : "",
+    r.benchQ !== undefined ? `bench quality ${r.benchQ.toFixed(1)}/10` : "",
   ].filter(Boolean);
   return `${r.label ?? r.key}  score ${r.score}  [${bits.filter(Boolean).join(" · ")}]${r.exclude ? `  EXCLUDED: ${r.exclude}` : ""}`;
+}
+
+// one candidate's speed bit, the source the score actually used, bench first, no stale est beside it
+export function speedBit(r: { bench?: BenchEvidence; measuredTps?: number | null; measuredPrefillTps?: number | null; modelProfile: ModelProfile }): string {
+  if (r.bench?.tps && r.bench.tps > 0.5) return `bench ${Math.round(r.bench.tps)} decode tok/s on this box`;
+  if (r.bench?.prefillTps && r.bench.prefillTps > 10) return `bench ${Math.round(r.bench.prefillTps)} prefill tok/s on this box`;
+  if (r.measuredTps && r.measuredTps > 0.5) return `measured ${r.measuredTps.toFixed(0)} decode tok/s`;
+  if (r.measuredPrefillTps && r.measuredPrefillTps > 10) return `measured ${r.measuredPrefillTps.toFixed(0)} prefill tok/s`;
+  return `est speed ${r.modelProfile.speedEst.toFixed(0)}/10`;
+}
+
+// the ranked list as an aligned table, one row per candidate, columns padded to their widest cell
+// d and p are decode and prefill tok/s, * means a live poll estimate, ~ a size estimate,
+// an excluded row trails its reason past the columns because that is the one fact worth the width
+export function rankTable(ranked: RankedCandidate[], limit = 8, showFit = false): string[] {
+  const usable = ranked.filter((r) => !r.exclude);
+  const rows = ranked.slice(0, limit).map((r) => ({ r, rank: usable.includes(r) ? `#${usable.indexOf(r) + 1}` : "-" }));
+  // decode and prefill get their own columns, plain tok/s, a * marks a live poll sample and a ~ a size estimate
+  const num = (v: number | null | undefined, mark = ""): string => v && v > 0.5 ? `${Math.round(v)}${mark}` : "-";
+  const decodeOf = (r: RankedCandidate): string => {
+    if (r.bench?.tps && r.bench.tps > 0.5) return num(r.bench.tps);
+    if (r.measuredTps && r.measuredTps > 0.5) return num(r.measuredTps, "*");
+    return `~${Math.round(r.modelProfile.speedEst)}`;
+  };
+  const prefillOf = (r: RankedCandidate): string => {
+    if (r.bench?.prefillTps && r.bench.prefillTps > 10) return num(r.bench.prefillTps);
+    if (r.measuredPrefillTps && r.measuredPrefillTps > 10) return num(r.measuredPrefillTps, "*");
+    return "-";
+  };
+  const table = rows.map(({ r, rank }) => [
+    rank,
+    (r.label ?? r.key).split("/")[0],
+    String(Math.round(r.score)),
+    ...(showFit ? [r.perf.toFixed(1), r.fit === undefined ? "-" : r.fit.toFixed(1)] : []),
+    ctxLabel(r.nCtx).replace("ctx ", ""),
+    r.same === undefined ? "-" : r.same.toFixed(0),
+    `${r.locality.toFixed(0)} ${r.kind}${r.rttMs ? ` ${Math.round(r.rttMs)}ms` : ""}`,
+    decodeOf(r),
+    prefillOf(r),
+    r.benchQ === undefined ? "-" : r.benchQ.toFixed(1),
+    r.exclude ? `EXCLUDED: ${r.exclude}` : r.own ? "own, queues behind your turn" : "",
+  ]);
+  const header = ["#", "box", "score", ...(showFit ? ["perf", "fit"] : []), "ctx", "same", "local", "decode", "prefill", "quality", ""];
+  const w = header.map((h, i) => Math.max(h.length, ...table.map((row) => row[i].length)));
+  const pad = (cells: string[]): string =>
+    cells
+      .slice(0, -1)
+      .map((c, i) => c.padEnd(w[i]))
+      .join(" ")
+      .trimEnd() + (cells[cells.length - 1] ? `  ${cells[cells.length - 1]}` : "");
+  return [pad(header), ...table.map(pad)];
+}
+
+// one honest sentence naming the formulas behind the numbers, built from the live weights so it cannot drift
+export function rankFormulaText(taskClass: TaskClass): string {
+  const w = PERF_WEIGHTS[taskClass];
+  const lw = LOCALITY_WEIGHT[taskClass];
+  const pc = (v: number): string => `${Math.round(v * 100)}`;
+  return `score = ${pc(1 - lw)}% perf + ${pc(lw)}% locality, perf = ${pc(w.quality)}% quality + ${pc(w.speed)}% speed + ${pc(w.size)}% size (0-100)`;
 }
 
 // rank candidates by fit for a migration, a live conversation moving to another box
 // availability is the first-order rule, everything usable sorts before everything excluded
 // so a worse-fit idle box always beats a perfect-fit busy one, and among usable ones fit decides
 export function rankForFit(candidates: Candidate[], taskClass: TaskClass = "code"): RankedCandidate[] {
+  const fleetTps = fleetDecodeCeiling(candidates);
   return candidates
     .map((c) => {
-      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps);
-      const locality = localityScore(c.kind, c.rttMs);
-      const { fit, capacity } = fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs);
+      const perf = perfScore(c.modelProfile, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.bench, fleetTps);
+      const locality = localityScore(c.kind, c.rttMs, c.warm);
+      const { fit, capacity } = fitScore(c.modelProfile, c.nCtx, c.same, c.measuredTps ?? null, taskClass, c.measuredPrefillTps, c.kind, c.rttMs, c.warm, c.bench, fleetTps);
       // score is the fit itself, on a 0..100 scale
       // locality is already one of fit's terms, and adding it again let a cramped LAN box beat a far roomier one over a few milliseconds of RTT
-      return { ...c, perf, locality, fit, capacity, score: Math.round(fit * 10) };
+      return { ...c, perf, locality, benchQ: c.bench?.qualityByClass?.[taskClass], fit, capacity, score: Math.round(fit * 10) };
     })
     .sort(compareRanked);
 }

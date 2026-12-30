@@ -25,6 +25,11 @@ import {
   samenessScore,
   rankForFit,
   rankCandidates,
+  rankLine,
+  relativeDecodeScore,
+  fleetDecodeCeiling,
+  rankFormulaText,
+  rankTable,
   hostKind,
   isSelfRecord,
   LEASE_IDLE_CHOICES_MIN,
@@ -44,8 +49,13 @@ assert.equal(q8big.quality, 10, "q8 + 8b size bump saturates quality");
 const unknown = parseModelProfile("model-alpha-box-b-model-b");
 assert.equal(unknown.quality, 5, "unknown quant → mid quality");
 
-const moe = parseModelProfile("model-f-a3b-30b-a3b-q4_k_m");
+const moe = parseModelProfile("model-f-a3b-35b-a3b-q4_k");
+assert.equal(moe.sizeB, 35, "an MoE keeps its total param count for capability");
 assert.equal(moe.activeB, 3, "MoE active params parsed");
+assert.ok(moe.quality > parseModelProfile("model-g-3b-q4_k").quality, "a 35b-a3b MoE out-ranks the same quant on a 3b model");
+assert.ok(moe.speedEst > parseModelProfile("model-h-35b-dense-q4_k").speedEst, "but it decodes faster, active params carry the speed estimate");
+// the size token must not swallow numbers that are not sizes
+assert.equal(parseModelProfile("gamma 400 prefill").sizeB, null, "a bare number like 400 in a name is not a model size");
 
 const fp16 = parseModelProfile("model-d-7b-fp16");
 assert.ok(fp16.quality >= 9.5, "fp16 is top quality");
@@ -324,6 +334,15 @@ assert.equal(served.quality, 4.5, "the served FILE beats /props model_ftype (whi
 const ternary = profileFromServer({ idOrName: "model-alpha-box-b-model-b", modelPath: "/nix/store/ccc-vpn1/models/Alpha-B/Alpha-B-TQ2_0.gguf" });
 assert.ok(ternary.quality < served.quality, "a ternary box ranks below an iq3 box of the same family");
 assert.equal(profileFromServer({ idOrName: "model-alpha-box-b-model-b" }).quality, 5, "no server evidence falls back to the name-based guess");
+// the capability bump must survive /props answering, or one machine ranks 20 points differently
+// depending on whether /props was up when it was last polled
+const sized = profileFromServer({ idOrName: "gamma-c-80b", modelPath: "/nix/store/x/Gamma-C-80B-Q4_K_M.gguf" });
+assert.ok(sized.quality >= 9, `a quant named by the served path still gets the size bump (got ${sized.quality})`);
+assert.equal(
+  profileFromServer({ idOrName: "gamma-c-80b" }).quality,
+  sized.quality,
+  "the same machine scores the same with and without /props",
+);
 
 // capacity, the window a server is actually running
 assert.ok(capacityScore(262144) > capacityScore(131072) && capacityScore(131072) > capacityScore(32768), "capacity grows with n_ctx");
@@ -351,10 +370,21 @@ assert.equal(samenessScore(IQ3, null), 5, "unknown evidence is neutral");
 const ALPHA_8B = { idOrName: "model-alpha-8b", modelPath: "/nix/store/ggg/Model-Alpha-8B-IQ3_K_S.gguf" };
 const ALPHA_4B = { idOrName: "model-alpha-4b", modelPath: "/nix/store/ggg/Model-Alpha-4B-IQ3_K_S.gguf" };
 const ALPHA_8B_OTHER = { idOrName: "model-alpha-8b", modelPath: "/nix/store/hhh/Model-Alpha-8B-IQ3_K_S.gguf" };
+const ALPHA_16B = { idOrName: "model-alpha-16b", modelPath: "/nix/store/jjj/Model-Alpha-16B-IQ3_K_S.gguf" };
 assert.ok(familyTokens(ALPHA_4B).includes("4b"), "a size written with its letters is kept, it is what tells two builds apart");
 assert.ok(!familyTokens(IQ3).some((t) => /^\d+$/.test(t)), "shard digits say nothing about the model");
 assert.ok(samenessScore(ALPHA_8B, ALPHA_4B) < samenessScore(ALPHA_8B, ALPHA_8B_OTHER), "a much smaller build of the same family is a worse landing spot than one of the same size");
 assert.ok(samenessScore(ALPHA_8B, ALPHA_8B_OTHER) >= 8, "same family, same size, same quant from another file is still a near-equivalent box");
+// direction matters, compacting down loses context and ability, moving up to a bigger sibling keeps everything
+assert.ok(samenessScore(ALPHA_16B, ALPHA_8B) <= 4, "compacting onto a smaller same-family build stays punished");
+assert.ok(samenessScore(ALPHA_8B, ALPHA_16B) >= 5.5, "moving up to a bigger same-family build is not punished");
+
+// warm prefix cache separates two boxes serving the identical model, the only signal that does
+const WARM_BOX = { key: "srv-warm/m", provider: "warm", label: "warm/alpha", modelProfile: parseModelProfile("model-alpha-iq3_ks"), kind: "lan", rttMs: 2, nCtx: 262144, warm: true };
+const COLD_BOX = { ...WARM_BOX, key: "srv-cold/m", provider: "cold", label: "cold/alpha", rttMs: 1 };
+const warmRanked = rankCandidates([COLD_BOX, WARM_BOX], "code");
+assert.ok(warmRanked[0].warm && warmRanked[1].warm, "both warm boxes outrank the closer cold one on the same model");
+assert.ok(rankLine(warmRanked[0]).includes("warm prefix cache"), "the rank line says why the warm box wins");
 
 // availability beats fit, an idle worse box outranks a busy perfect one
 const PERFECT = { key: "srv-big/m", provider: "big", label: "big/m", modelProfile: { quality: 9.5, speedEst: 9, sizeB: 8, activeB: null }, kind: "loopback", nCtx: 262144, same: 10 };
@@ -425,5 +455,41 @@ const graced = new Map([["srv-a/m", 1000], ["srv-b/m", 1000], ["srv-c/m", 500]])
 assert.deepEqual(graceKeys(graced, (id) => id !== "srv-b", 2_000, 10_000), ["srv-a/m", "srv-c/m"], "a busy server keeps a vanished session's key, a quiet one releases it");
 assert.equal(graced.has("srv-b/m"), false, "a quiet server's grace key leaves the map");
 assert.deepEqual(graceKeys(graced, () => true, 2_000, 1_000), ["srv-a/m"], "the cap expires an old key even while its server stays busy");
+
+// fleet-relative decode, the fastest measured box is 10 and the rest land as a percentage of it
+{
+  const base = { modelProfile: { quality: 5, speedEst: 5, sizeB: 3, activeB: null }, kind: "lan", nCtx: 262144, same: 10 };
+  const fast = { key: "srv-f/m", provider: "f", ...base, bench: { tps: 100 } };
+  const slow = { key: "srv-g/m", provider: "g", ...base, bench: { tps: 35 } };
+  assert.equal(relativeDecodeScore(100, 100), 10, "the fastest measured box scores 10");
+  assert.equal(relativeDecodeScore(50, 100), 5, "half the fleet top lands at 5");
+  assert.equal(relativeDecodeScore(35, 100), 3.5, "a third of the fleet top lands at 3.5");
+  assert.equal(fleetDecodeCeiling([slow, fast]), 100, "the ceiling is the fleet's fastest decode");
+  assert.equal(fleetDecodeCeiling([{ key: "x", provider: "x", ...base }]), null, "no measurements means no ceiling and the old ruler stays");
+  const ranked = rankCandidates([fast, slow], "light");
+  assert.equal(ranked[0].key, "srv-f/m", "the faster box wins a speed-weighted class");
+  const gap = ranked[0].perf - ranked[1].perf;
+  assert.ok(gap > 4, `a 3x decode gap moves perf by ${gap.toFixed(1)}, not zero`);
+  assert.ok(rankLine(ranked[0]).includes("bench 100 decode tok/s"), "the line names the source the score used");
+  assert.ok(!rankLine(ranked[0]).includes("est speed"), "no stale est speed sits beside a bench number");
+  const cold = rankCandidates([{ ...fast, bench: undefined }], "light");
+  assert.ok(!rankLine(cold[0]).includes("bench"), "an unbenchmarked line keeps the old display");
+}
+
+// the rank table has a header and aligned columns, notes run last so numbers never shift
+{
+  const base = { modelProfile: { quality: 5, speedEst: 5, sizeB: 3, activeB: null }, kind: "lan", nCtx: 262144, same: 10 };
+  const ranked = rankCandidates([
+    { key: "srv-a/m", provider: "a", label: "short", ...base, bench: { tps: 100, prefillTps: 230, qualityByClass: { light: 9 } } },
+    { key: "srv-b/m", provider: "b", label: "a much longer model name here", ...base, exclude: "busy 1/1" },
+  ], "light");
+  const table = rankTable(ranked);
+  assert.ok(table[0].startsWith("#  box") && table[0].includes("decode") && table[0].includes("prefill") && table[0].includes("quality"), "the header names every column in plain words");
+  assert.ok(!table[0].includes("bench q"), "no cryptic bench header survives");
+  assert.ok(table[1].startsWith("#1 short"), `the usable row ranks first: ${table[1]}`);
+  assert.ok(table[2].includes("EXCLUDED: busy 1/1") && table[2].trimStart().startsWith("-"), `the excluded row keeps its reason: ${table[2]}`);
+  assert.ok(table[1].includes("100") && table[1].includes("230"), `speed lands as plain tok/s numbers: ${table[1]}`);
+  assert.ok(rankFormulaText("code").includes("60% quality") && rankFormulaText("code").includes("35% locality"), "the title states the real weights, straight from the live tables");
+}
 
 console.log("score.test.mjs: all assertions passed");

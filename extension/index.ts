@@ -3865,7 +3865,7 @@ export default function (pi: ExtensionAPI) {
       const a = (args ?? {}) as { task?: unknown; wait?: unknown; task_class?: unknown };
       const cls = a.task_class && a.task_class !== "auto" ? String(a.task_class) : "auto";
       return childWindow(() => [
-        `${theme.fg("accent", "\u26d1 fleet_subagent")} \u00b7 ${theme.fg("muted", `class ${cls} \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
+        `${theme.fg("accent", "fleet_subagent")} \u00b7 ${theme.fg("muted", `class ${cls} \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
         theme.fg("muted", `  task: ${clip(String(a.task ?? ""), 90)}`),
       ]);
     },
@@ -3873,7 +3873,7 @@ export default function (pi: ExtensionAPI) {
       const d = result.details as FleetWin | undefined;
       return childWindow(() => {
         if (!d || d.kind !== "subagent") return contentLines(result);
-        const head = `\u26d1 ${d.provider}/${d.model}`;
+        const head = `${d.provider}/${d.model}`;
         let state: string;
         let color: "success" | "muted" | "error";
         if (d.detached) {
@@ -4057,7 +4057,7 @@ export default function (pi: ExtensionAPI) {
       const a = (args ?? {}) as { tasks?: unknown[]; wait?: unknown };
       const tasks = Array.isArray(a.tasks) ? a.tasks : [];
       return childWindow(() => [
-        `${theme.fg("accent", "\u26d1 fleet_batch")} \u00b7 ${theme.fg("muted", `${tasks.length} task(s) \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
+        `${theme.fg("accent", "fleet_batch")} \u00b7 ${theme.fg("muted", `${tasks.length} task(s) \u00b7 ${a.wait === true ? "waiting" : "detached"}`)}`,
       ]);
     },
     renderResult(result, _options, theme, _context) {
@@ -4067,7 +4067,7 @@ export default function (pi: ExtensionAPI) {
         const total = d.total ?? d.children?.length ?? 0;
         const state = d.running ? "running" : "done";
         const lines = [
-          `${theme.fg("accent", "\u26d1 fleet_batch")} \u00b7 ${theme.fg("muted", `${total} task(s), ${d.notRun ?? 0} not run`)} \u00b7 ${theme.fg(d.running ? "success" : "muted", state)}`,
+          `${theme.fg("accent", "fleet_batch")} \u00b7 ${theme.fg("muted", `${total} task(s), ${d.notRun ?? 0} not run`)} \u00b7 ${theme.fg(d.running ? "success" : "muted", state)}`,
         ];
         const children = d.children ?? [];
         if (children.length) {

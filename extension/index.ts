@@ -72,6 +72,7 @@ import {
   rngOf,
   digestOf,
   parseSseCompletion,
+  prefillRateFromPair,
   qualityPathOf,
   scoreResponses,
   speedPathOf,
@@ -1411,6 +1412,11 @@ export default function (pi: ExtensionAPI) {
   // the probe asks for long verbatim output so decode runs long enough to time honestly
   const BENCH_PROBE_PROMPT = "Repeat the word fleet over and over, one word per line, until you have written 200 lines. Write nothing else.";
   const BENCH_PROBE_TOKENS = 280;
+  // prefill needs a prompt long enough to dominate the per-request floor, so the same filler is measured at two
+  // sizes and differenced, a rate over the short one alone reports that floor rather than the box
+  const PREFILL_UNIT = "the quick brown fox jumps over the lazy dog. ";
+  const PREFILL_SHORT_UNITS = 200; // about 2k prompt tokens
+  const PREFILL_LONG_UNITS = 800; // about 8k, a few seconds of real prompt eval even on a slow box
 
   const benchReads = new Map<string, { mtimeMs: number; rec: unknown }>(); // parsed archive keyed by mtime, reads ride every poll
 
@@ -1445,7 +1451,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // one streamed chat completion, cache_prompt false so the probe pays a real prefill on this box
-  async function benchCompletion(baseUrl: string, apiKey: string | undefined, prompt: string, maxTokens: number): Promise<{ text: string; tps: number | null; prefillTps: number | null }> {
+  async function benchCompletion(baseUrl: string, apiKey: string | undefined, prompt: string, maxTokens: number): Promise<{ text: string; tps: number | null; prefillTps: number | null; promptN: number | null; promptMs: number | null }> {
     const root = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey && apiKey !== "none") headers.authorization = `Bearer ${apiKey}`;
@@ -1561,10 +1567,12 @@ export default function (pi: ExtensionAPI) {
     const benchName = displayKey(modelKey(model)) ?? displayKey(`${serverId}/${model.id}`);
     ctx.ui.notify(`bench started on ${benchName}, ${tasks.length + 1} runs${samples ? ` including ${samples} public samples` : ""}, the footer tracks it and the session stays usable`, "info");
     const responses: Record<string, string> = {};
-    let probe: { text: string; tps: number | null; prefillTps: number | null };
+    let probe: { text: string; tps: number | null; prefillTps: number | null; promptN: number | null; promptMs: number | null };
+    let prefillShort: { promptN: number | null; promptMs: number | null };
+    let prefillLong: { promptN: number | null; promptMs: number | null };
     benchRunning = true;
     let done = 0;
-    const total = tasks.length + 2; // warmup and the speed probe included
+    const total = tasks.length + 4; // warmup, the speed probe and both prefill probes included
     const tick = (): void => benchStatus(`bench ${benchName} ${++done}/${total}`);
     try {
       // one short warmup so first-request costs never land in the probe
@@ -1575,6 +1583,11 @@ export default function (pi: ExtensionAPI) {
         tick();
       }
       probe = await benchCompletion(target.baseUrl, apiKey, BENCH_PROBE_PROMPT, BENCH_PROBE_TOKENS);
+      tick();
+      // the larger prompt goes first, so a cache left by the smaller one cannot make the larger one look cheaper
+      prefillLong = await benchCompletion(target.baseUrl, apiKey, PREFILL_UNIT.repeat(PREFILL_LONG_UNITS), 1);
+      tick();
+      prefillShort = await benchCompletion(target.baseUrl, apiKey, PREFILL_UNIT.repeat(PREFILL_SHORT_UNITS), 1);
       tick();
     } catch (e) {
       ctx.ui.notify(`bench aborted, ${e instanceof Error ? e.message : String(e)}`, "error");
@@ -1606,7 +1619,17 @@ export default function (pi: ExtensionAPI) {
     const qualityPath = qualityPathOf(benchDir, sig);
     const quality = appendQualityRun(readBenchRecord<QualityRecord>(qualityPath), { at, quality: byClass, seed, sample: samples }, SUITE_VERSION);
     quality.sig = sig;
-    const speed: SpeedRecord = { sig, serverId, at, tps: probe.tps, prefillTps: probe.prefillTps };
+    // the gap the rate was measured across rides along, so an odd figure stays auditable
+    const prefillGap = prefillLong.promptN !== null && prefillShort.promptN !== null ? prefillLong.promptN - prefillShort.promptN : null;
+    const speed: SpeedRecord = {
+      sig,
+      serverId,
+      suite: SUITE_VERSION,
+      at,
+      tps: probe.tps,
+      prefillTps: prefillRateFromPair({ tokens: prefillShort.promptN, ms: prefillShort.promptMs }, { tokens: prefillLong.promptN, ms: prefillLong.promptMs }),
+      prefillTokens: prefillGap,
+    };
     try {
       mkdirSync(benchDir, { recursive: true });
       writeJsonAtomic(qualityPath, JSON.stringify(quality));
@@ -1618,7 +1641,10 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const qBits = Object.entries(quality.quality).map(([c, v]) => `${c} ${(v as number).toFixed(1)}`).join(" ");
-    const sBits = [speed.tps ? `decode ${Math.round(speed.tps)} tok/s` : "", speed.prefillTps ? `prefill ${Math.round(speed.prefillTps)} tok/s` : ""].filter(Boolean).join(", ");
+    const prefillBit = speed.prefillTps
+      ? `prefill ${Math.round(speed.prefillTps)} tok/s over a ${Math.round((speed.prefillTokens ?? 0) / 1000)}k token difference`
+      : "prefill not available";
+    const sBits = [speed.tps ? `decode ${Math.round(speed.tps)} tok/s` : "", prefillBit].filter(Boolean).join(", ");
     const summary = `${benchName}: ${qBits}${sBits ? ` | ${sBits}` : ""} | archived`;
     // the entry persists in the transcript, one block per run surviving reload and scrollback,
     // the notice is the same words as a toast, a transient echo rather than the record

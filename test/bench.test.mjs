@@ -16,6 +16,7 @@ import {
   parseGsm8kRow,
   parseMmluRow,
   parseSseCompletion,
+  prefillRateFromPair,
   qualityPathOf,
   rngOf,
   scoreResponses,
@@ -26,10 +27,11 @@ import { fitScore, perfScore, rankCandidates } from "../extension/scoring.ts";
 
 // version and comparability
 assert.match(SUITE_VERSION, /^\d+\.\d+\.\d+$/, "the suite is versioned semantically");
-assert.equal(suiteComparable("0.0.9"), false, "a minor bump makes an archive incomparable");
-assert.equal(suiteComparable("1.1.0"), false, "a major bump makes an archive incomparable");
-assert.equal(suiteComparable("0.1.9"), true, "a patch bump keeps an archive comparable");
-assert.equal(suiteComparable("0.2.9"), false, "the next minor is incomparable from the start");
+assert.equal(suiteComparable("0.1.9"), false, "the prefill floor era is incomparable from 0.2.0");
+assert.equal(suiteComparable("1.2.0"), false, "a major bump makes an archive incomparable");
+assert.equal(suiteComparable("0.2.9"), true, "a patch bump keeps an archive comparable");
+assert.equal(suiteComparable("0.3.9"), false, "the next minor is incomparable from the start");
+assert.equal(SUITE_VERSION.split(".")[2], "0", "a minor bump starts at a clean patch position");
 
 // the suite is seeded, the same seed yields identical prompts and the same answers score 1
 const seed = 1234;
@@ -110,6 +112,28 @@ const sse = parseSseCompletion(body);
 assert.equal(sse.text, "Hello", "deltas concatenate");
 assert.equal(sse.prefillTps, 61.5, "prompt_per_second becomes prefill speed");
 assert.equal(sse.tps, 78.6, "predicted_per_second becomes decode speed");
+// the raw prompt pair rides the same timings block, so prefill can be differenced rather than read off one
+// short prompt, numbers below are one real box answering "hi" with the chat template around it
+const timed = parseSseCompletion('data: {"choices":[{"delta":{"content":""}}],"timings":{"prompt_n":53,"prompt_ms":752.568,"prompt_per_second":70.425,"predicted_n":1,"predicted_ms":0.001,"predicted_per_second":0}}');
+assert.equal(timed.promptN, 53, "the prompt tokens the server counted, template included");
+assert.equal(timed.promptMs, 752.568, "and the prompt eval window in ms");
+
+{
+  // the same box on a long prompt, and the rate that pair implies, which is the box's steady state rather
+  // than the per-request floor a short prompt divides by
+  const short = { tokens: 53, ms: 752.568 };
+  const long = { tokens: 12051, ms: 16848.1 };
+  const pair = prefillRateFromPair(short, long);
+  assert.ok(pair !== null && Math.abs(pair - 745.4) < 0.2, `the difference gives the honest rate, got ${pair}`);
+  const shortRate = (53 / 752.568) * 1000;
+  assert.ok(pair !== null && shortRate < pair / 5, `one short prompt reads an order of magnitude low, got ${shortRate.toFixed(1)} against ${pair === null ? "nothing" : pair.toFixed(0)}`);
+  assert.equal(prefillRateFromPair({ tokens: 1000, ms: 500 }, { tokens: 2000, ms: 500 }), null, "an unchanged window measures nothing");
+  assert.equal(prefillRateFromPair({ tokens: 2000, ms: 500 }, { tokens: 1000, ms: 900 }), null, "a long prompt with fewer tokens is not a difference");
+  assert.equal(prefillRateFromPair({ tokens: null, ms: 500 }, { tokens: 2000, ms: 900 }), null, "a build without the pair yields nothing");
+  assert.equal(prefillRateFromPair({ tokens: 1000, ms: 500 }, { tokens: 1010, ms: 20_000 }), null, "a rate under ten is a stalled box, not a measurement");
+  assert.equal(prefillRateFromPair({ tokens: 1_000_000, ms: 1 }, { tokens: 2_000_000, ms: 2 }), null, "a window smaller than the tokens counted is nonsense");
+}
+
 const thinkOnly = parseSseCompletion(['data: {"choices":[{"delta":{"reasoning_content":"39"}}]}', 'data: {"choices":[{"delta":{"reasoning_content":"1"}}]}'].join("\n"));
 assert.equal(thinkOnly.text, "391", "a thinking model that answers only in reasoning still scores");
 const bothFields = parseSseCompletion(['data: {"choices":[{"delta":{"reasoning_content":"noise"}}]}', 'data: {"choices":[{"delta":{"content":"4"}}]}'].join("\n"));
@@ -128,15 +152,15 @@ assert.equal(modelIdentityOf("C:\\models\\Model-Alpha.gguf"), "model-alpha.gguf|
 
 // run history, repeated benches of one model average instead of overwriting, a dead run is recorded but never averaged
 const emptyRun = { at: 1, quality: { light: 0, code: 0 } };
-let rec = appendQualityRun(null, { at: 1, quality: { light: 8.75 }, seed: 1 }, "0.1.0");
-rec = appendQualityRun({ ...rec, sig: "s" }, { at: 2, quality: { light: 9.58 }, seed: 2 }, "0.1.0");
+let rec = appendQualityRun(null, { at: 1, quality: { light: 8.75 }, seed: 1 }, SUITE_VERSION);
+rec = appendQualityRun({ ...rec, sig: "s" }, { at: 2, quality: { light: 9.58 }, seed: 2 }, SUITE_VERSION);
 assert.ok(Math.abs(rec.quality.light - (8.75 + 9.58) / 2) < 1e-9, "two runs average");
 assert.equal(rec.runs.length, 2, "both runs kept newest first");
 assert.equal(rec.runs[0].seed, 2, "the newest run leads");
-rec = appendQualityRun(rec, emptyRun, "0.1.0");
+rec = appendQualityRun(rec, emptyRun, SUITE_VERSION);
 assert.ok(Math.abs(rec.quality.light - (8.75 + 9.58) / 2) < 1e-9, "an all zero run is recorded but not averaged");
 assert.equal(rec.runs.length, 3, "the dead run is still kept for the audit trail");
-for (let i = 0; i < 6; i++) rec = appendQualityRun(rec, { at: 10 + i, quality: { light: 10 } }, "0.1.0");
+for (let i = 0; i < 6; i++) rec = appendQualityRun(rec, { at: 10 + i, quality: { light: 10 } }, SUITE_VERSION);
 assert.equal(rec.runs.length, 5, "the history is capped at five");
 rec = appendQualityRun(rec, { at: 99, quality: { light: 4 } }, "9.9.9");
 assert.equal(rec.runs.length, 1, "a record from another suite minor starts fresh");
@@ -156,11 +180,15 @@ const q = { sig, suite: SUITE_VERSION, at: 1, quality: { code: 8.5 } };
 assert.deepEqual(benchEvidenceOf(q, null), { qualityByClass: { code: 8.5 } }, "current-suite quality counts");
 assert.deepEqual(benchEvidenceOf({ ...q, suite: "0.0.9" }, null), {}, "a minor bump makes an archive incomparable");
 assert.deepEqual(benchEvidenceOf({ ...q, suite: "1.1.0" }, null), {}, "a major bump makes an archive incomparable");
-assert.deepEqual(benchEvidenceOf({ ...q, suite: "0.1.9" }, null), { qualityByClass: { code: 8.5 } }, "a patch bump keeps an archive comparable");
+assert.deepEqual(benchEvidenceOf({ ...q, suite: "0.2.9" }, null), { qualityByClass: { code: 8.5 } }, "a patch bump keeps an archive comparable");
+assert.deepEqual(benchEvidenceOf({ ...q, suite: "0.1.9" }, null), {}, "a record from the prefill floor era counts for nothing");
 assert.deepEqual(benchEvidenceOf({ sig, suite: SUITE_VERSION, at: 1, quality: { code: 0, light: 0 } }, null), {}, "an all zero record is treated as no evidence");
-assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", at: 1, tps: 40, prefillTps: 60 }), { tps: 40, prefillTps: 60 }, "speed applies without quality");
-assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", at: 1, tps: 0.2, prefillTps: 4 }), {}, "speed under the floor is noise");
-assert.equal(benchEvidenceOf(q, { sig, serverId: "s", at: 1, tps: 40, prefillTps: null }).tps, 40, "quality and speed merge");
+assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", suite: SUITE_VERSION, at: 1, tps: 40, prefillTps: 60 }), { tps: 40, prefillTps: 60 }, "speed applies without quality");
+assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", suite: SUITE_VERSION, at: 1, tps: 0.2, prefillTps: 4 }), {}, "speed under the floor is noise");
+assert.equal(benchEvidenceOf(q, { sig, serverId: "s", suite: SUITE_VERSION, at: 1, tps: 40, prefillTps: null }).tps, 40, "quality and speed merge");
+// decode kept its method across the bump so it still applies, prefill did not, so an old figure is refused
+assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", suite: "0.1.9", at: 1, tps: 40, prefillTps: 96 }), { tps: 40 }, "prefill from the floor era is refused");
+assert.deepEqual(benchEvidenceOf(null, { sig, serverId: "s", at: 1, tps: 40, prefillTps: 96 }), { tps: 40 }, "a record without a suite version measured no usable prefill");
 
 // ranker integration, bench evidence overrides inference on both axes
 const base = { key: "srv-a/m", provider: "a", modelProfile: { quality: 5, speedEst: 5, sizeB: 7, activeB: null }, kind: "lan", rttMs: 2 };

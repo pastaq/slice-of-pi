@@ -16,8 +16,10 @@ import { createHash } from "node:crypto";
 import { clamp, type BenchEvidence, type TaskClass } from "./scoring.ts";
 
 // semantic version, a patch bump leaves archives comparable, a minor or major bump does not,
-// so cosmetic prompt fixes are 0.1.1 while anything that can move a score is 0.2.0
-export const SUITE_VERSION = "0.1.0";
+// so cosmetic prompt fixes are 0.2.1 while anything that can move a score is 0.3.0
+// 0.2.0 because prefill changed meaning, an 0.1.x record measured the per-request floor of a short probe
+// rather than the box, so neither its quality mean nor that figure may feed a score built from the new one
+export const SUITE_VERSION = "0.2.0";
 
 // an archived run counts while its major and minor match, the patch position is ignored
 export function suiteComparable(stored: string): boolean {
@@ -257,11 +259,13 @@ export function aggregateQuality(scores: TaskScore[], taskClass: TaskClass): num
 // which is the honest per-box speed with no estimation, present only when the request forced fresh prompt eval
 // a thinking model streams its answer in reasoning_content while content stays empty, so both are read and
 // content wins when the server streams both, the fallback keeps scoring alive on builds that answer only there
-export function parseSseCompletion(body: string): { text: string; tps: number | null; prefillTps: number | null } {
+export function parseSseCompletion(body: string): { text: string; tps: number | null; prefillTps: number | null; promptN: number | null; promptMs: number | null } {
   let content = "";
   let reasoning = "";
   let tps: number | null = null;
   let prefillTps: number | null = null;
+  let promptN: number | null = null;
+  let promptMs: number | null = null;
   for (const line of body.split("\n")) {
     const m = line.match(/^data:\s*(.*)$/);
     if (!m || m[1] === "[DONE]") continue;
@@ -280,9 +284,30 @@ export function parseSseCompletion(body: string): { text: string; tps: number | 
     if (t && typeof t === "object") {
       if (typeof t.predicted_per_second === "number" && t.predicted_per_second > 0) tps = t.predicted_per_second;
       if (typeof t.prompt_per_second === "number" && t.prompt_per_second > 0) prefillTps = t.prompt_per_second;
+      // the raw pair is kept as well, since a rate over one short prompt is the per-request floor rather than
+      // the box's throughput, and the honest number comes from differencing two prompt sizes
+      if (typeof t.prompt_n === "number" && t.prompt_n > 0) promptN = t.prompt_n;
+      if (typeof t.prompt_ms === "number" && t.prompt_ms > 0) promptMs = t.prompt_ms;
     }
   }
-  return { text: content || reasoning, tps, prefillTps };
+  return { text: content || reasoning, tps, prefillTps, promptN, promptMs };
+}
+
+// prefillRateFromPair differences two prompt sizes measured on one box, so the fixed per-request cost cancels
+// and what is left is the rate the box actually sustains on a real prompt, both requests forcing fresh eval
+export function prefillRateFromPair(
+  short: { tokens: number | null; ms: number | null },
+  long: { tokens: number | null; ms: number | null },
+): number | null {
+  if (typeof short.tokens !== "number" || typeof short.ms !== "number") return null;
+  if (typeof long.tokens !== "number" || typeof long.ms !== "number") return null;
+  const dn = long.tokens - short.tokens;
+  const dms = long.ms - short.ms;
+  if (!(dn > 0) || !(dms > 0)) return null;
+  const rate = (dn / dms) * 1000;
+  // a rate under 10 tok/s is a stalled box rather than a measurement, and one over two hundred thousand
+  // means the server reported a prompt window far smaller than the tokens it counted
+  return Number.isFinite(rate) && rate > 10 && rate < 200_000 ? rate : null;
 }
 
 // ARCHIVE
@@ -337,8 +362,10 @@ export interface SpeedRecord {
   sig: string; // the model signature this box served during the run, a digest
   serverId: string; // physical server identity, never a hostname or address
   at: number; // epoch ms of the run
+  suite?: string; // the suite version this run measured under, absent on records from before the prefill change
   tps: number | null; // decode tok/s measured on this box
-  prefillTps: number | null; // prompt eval tok/s measured on this box
+  prefillTps: number | null; // prompt eval tok/s, the rate between two prompt sizes rather than one short one
+  prefillTokens?: number | null; // the token gap the rate was measured across, so a low rate is auditable
 }
 
 // digests keep raw paths and identities out of file names
@@ -369,7 +396,9 @@ export function benchEvidenceOf(quality: QualityRecord | null, speed: SpeedRecor
     if (vals.length && vals.some((v) => v > 0)) ev.qualityByClass = byClass;
   }
   if (speed && speed.tps && speed.tps > 0.5) ev.tps = speed.tps;
-  if (speed && speed.prefillTps && speed.prefillTps > 10) ev.prefillTps = speed.prefillTps;
+  // prefill applies only while the record carries the suite it was measured under, since an older record holds
+  // the short probe's floor and decode alone kept the same method across the bump
+  if (speed && suiteComparable(speed.suite ?? "") && speed.prefillTps && speed.prefillTps > 10) ev.prefillTps = speed.prefillTps;
   return ev;
 }
 

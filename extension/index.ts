@@ -3917,6 +3917,12 @@ export default function (pi: ExtensionAPI) {
         };
       }
       let sel = pickIdleSlot(pin, cls);
+      // a pin names a box the caller chose on purpose, so before answering no, ask that box itself instead of
+      // trusting the slot state our last poll cached, one refresh on the refusal path only
+      if (pin && !sel.model && sel.ranked.some((r) => (r.exclude ?? "").startsWith("busy"))) {
+        await pollSlots();
+        sel = pickIdleSlot(pin, cls);
+      }
       const { model, ranked, chosen } = sel;
       if (!model) {
         const head = pin

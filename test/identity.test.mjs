@@ -654,6 +654,18 @@ const sent = [];
   assert.equal(listed.filter((l) => l.includes("⚑")).length, 1, `only the leased box is flagged: ${JSON.stringify(listed)}`);
   assert.match(listed[1], /(idle|busy )/, `and a leased row still shows its slot state: ${listed[1]}`);
 
+  // a pin is an explicit choice of box, so a busy reading from the last poll must not be the last word,
+  // and one fresh read of that server settles it, here a stale cache says busy while the box is already free
+  // this box is ours, so local mode tasks it, and the pin is the provider/id spelling rather than the bare name
+  await commands.lease.handler("set_lease off", ctx);
+  await commands.lease.handler("subagents local", ctx);
+  a.state.busy = true;
+  await sleep(1300); // one poll caches that our own box is busy
+  a.state.busy = false; // the box freed, and the cache has not caught up yet
+  const stalePin = await tools.fleet_subagent.execute("t", { task: "dig around", model: "lan_box/alpha.m" }, undefined, undefined, ctx);
+  assert.equal(stalePin.isError, false, `a fresh read clears the stale busy reading, got: ${stalePin.content?.[0]?.text}`);
+  assert.ok(stalePin.details?.jobId, "and the child started on the box that was pinned");
+
   leased.close();
   a.srv.close();
   b.srv.close();

@@ -4,6 +4,18 @@ Pi shows these entries under **Extension Updates** on the launch after a package
 entry from the commits in the release range, titles only, grouped under Features, Bug fixes and Chores, with
 empty groups omitted. Headings match the `version` field in `package.json`.
 
+## [0.10.0] - 2027-01-02
+
+### Features
+
+- add thinking level knobs to fleet dispatch
+
+### Bug fixes
+
+- differ two prompt sizes for prefill
+- re-read a pinned box before calling it busy
+- match a pin given in the provider/id spelling
+
 ## [0.9.1] - 2026-12-31
 
 ### Bug fixes

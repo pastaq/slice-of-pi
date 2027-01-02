@@ -1908,8 +1908,14 @@ export default function (pi: ExtensionAPI) {
   function namesForServerKey(key: string): string[] {
     const cut = key.indexOf("/");
     const id = cut > 0 ? key.slice(0, cut) : key;
+    const modelId = cut > 0 ? key.slice(cut + 1) : "";
     const out = [id, nameById.get(id) ?? id];
-    for (const [prov, pid] of idByProvider) if (pid === id) out.push(prov);
+    // a pin may be the provider/id spelling from models.json that a model copies out of fleet_status, so the
+    // composite belongs here too and not only the bare address name a human would type
+    for (const [prov, pid] of idByProvider) if (pid === id) {
+      out.push(prov);
+      if (modelId) out.push(`${prov}/${modelId}`);
+    }
     for (const m of fleetModels()) if (modelKey(m) === key && m.name) out.push(m.name);
     return out.map((s) => String(s).toLowerCase());
   }

@@ -274,6 +274,12 @@ const sent = [];
   assert.match(blocked.content[0].text, /user sets Subagents/, "and points at who owns the decision");
   assert.equal(Number((await readLease(announcePort)).subagents), 0, "nothing was tasked");
 
+  // a pin may be the provider/id spelling a model copies out of fleet_status, which has to find the same box
+  // the bare address name finds, rather than answering that no candidate matches
+  const pinned = await tools.fleet_subagent.execute("t", { task: "dig around", model: "lan_box/alpha.m" }, undefined, undefined, ctx);
+  assert.equal(pinned.isError, true, "the provider/id spelling resolves to a box instead of to nothing");
+  assert.match(pinned.content[0].text, /Subagents is remote/, "and the same rule refuses it as the bare name, got: " + pinned.content[0].text);
+
   // off means no delegation at all, both tools answer one terse line and work stays local
   await commands.lease.handler("subagents off", ctx);
   const bothTools = [

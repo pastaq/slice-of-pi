@@ -144,6 +144,12 @@ cannot be unstored, only rewritten.
 - Where children may run is a human setting with three answers, `remote` other boxes only and the default,
   `local` this box only, `off` no delegation at all. No tool parameter opens it, and `off` answers both tools
   with one terse line so the work stays local.
+- A child starts as a fresh pi and inherits no thinking level from us, so the level is chosen at dispatch
+  from the class hint, bounded by the `/lease thinking` ceiling, then pulled down to what the target model
+  actually supports. Only a downward walk is allowed, since pi's own clamp searches upward first and would
+  hand a child a level above what was asked or above the ceiling. A registry entry with nothing to say about
+  reasoning keeps the ask and lets pi decide, and an adopted child from an older build says nothing rather than
+  guessing a level it never recorded.
 - Dispatch is detached, the call returns a job id and the result arrives as a follow-up. Nothing kills a
   child mid-request, a wait that ends releases the call and leaves the child running, and a child on this
   session's own box is never waited for, since our turn holds the only slot there.
@@ -171,7 +177,7 @@ cannot be unstored, only rewritten.
 | Path | What |
 |---|---|
 | `extension/index.ts` | discovery, polling, lease state, guard, eviction, subagents, the queue, `/lease`, `/models`, `/rank`, the fleet tools, and the startup notice naming discovered subagent providers |
-| `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement |
+| `extension/scoring.ts` | pure logic, quant and size quality, perf by task class, locality, fingerprinting, union-find grouping, fit and dispatch ranking, peer claim judgement, the thinking ladder and the child level choice |
 | `extension/bench.ts` | the benchmark suite with `SUITE_VERSION`, deterministic checkers, the sse timing parse and archive identity, pure |
 | `extension/transcript.ts` | the children view, sidecar transcript parsing and body lines, pure |
 | `tools/leakcheck.mjs` | the privacy gate, nothing about our machines may reach the published tree |
@@ -187,12 +193,14 @@ cannot be unstored, only rewritten.
   accepts the change.
 - Config is `~/.pi/agent/slice-of-pi.json`, one spelling with no fallback, overridable by `SLICE_OF_PI_PORT`,
   `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_CHILD_WAIT_MS`, `SLICE_OF_PI_LEASE_IDLE_MS`,
-  `SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT`, `SLICE_OF_PI_ALLOW_TAILNET_LEASE` and
-  `SLICE_OF_PI_SUBAGENT_ALLOW`. The allowlist env reads `default` or a comma list of `provider/id`, and a
+  `SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_THINKING_CAP`, `SLICE_OF_PI_CHILD_SHORTCUT`,
+  `SLICE_OF_PI_ALLOW_TAILNET_LEASE` and `SLICE_OF_PI_SUBAGENT_ALLOW`. The allowlist env reads `default` or a comma list of `provider/id`, and a
   suite pins it the way it pins `SLICE_OF_PI_FLEET_KEY`, since its mock fleet is not in a human's saved list.
   The allowlist gates dispatch only, never eviction, parking or a best-fit landing read.
   `/lease subagent_provider` writes `subagentProvider` back to that file read-modify-write, other keys
-  untouched, and an env value beats it. A config number that is not a number falls back to its
+  untouched, and an env value beats it. `/lease thinking` writes `subagentThinkingCap` the same way, its
+  answers are `any`, `session` or a level name, `any` is the default, and an answer pi cannot name falls
+  back to `any` rather than reaching a spawn. A config number that is not a number falls back to its
   default rather than reaching a timer or a lease, and a `childShortcut` that is not a chord pi can name falls
   back to `alt+s` rather than binding nothing. `tattletale: false` silences the notice about clients hitting fleet servers without slice-of-pi. `SLICE_OF_PI_CHILD_WAIT_MS` is milliseconds and is what a
   test uses to watch a bounded wait release.

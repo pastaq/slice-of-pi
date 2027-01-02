@@ -96,6 +96,7 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚙ remote · ⇆ :8790 · 
 | `/lease autolease on\|off\|minutes` | idle-release policy, minutes snap to 5, 10, 15, 30 or 60, default on at 30 minutes |
 | `/lease subagents remote\|local\|off` | where children may run, other boxes, this box only, or no delegation, default remote |
 | `/lease subagent_provider [name]` | which runner children go through, `slice-of-pi` native or a discovered provider, bare shows the list, the Subagent provider row cycles it, the choice is stored in the config file, and a run through `pi-subagents` also shows in their own fleet view |
+| `/lease thinking [any\|session\|<level>]` | the ceiling a child may think at, `any` means nothing bounds it and is the default, `session` caps at this session's own level, a level name caps there, bare shows the choice, the Subagent thinking row cycles it, and the level is stored in the config file |
 | `/lease queue <task>` | queue your own work, `queue` lists, `queue clear` empties, 20 items and 2 running |
 | `/lease dispatch <task>` | run one task on the best idle unclaimed slot |
 | `/lease children` | the inspector for this session's subagents, `childShortcut` opens it when the native runner is selected, up and down pick a child, K and J scroll and pin, Enter expands, s steers, i aborts, k kills, `children kill <#>` kills by the number the view shows |
@@ -108,6 +109,14 @@ slice-of-pi: ⛁ 3/5 idle · ⧈ busy · ⚑ gpu1 · ⚙ remote · ⇆ :8790 · 
 The tools the model sees are `fleet_subagent` for one step, `fleet_batch` for 1 to 8 independent tasks in
 one call, `fleet_steer` to correct a running child, `fleet_status` for what is free right now, and
 `fleet_results` for the children in flight.
+
+A child starts as a fresh pi and inherits no thinking level from the session that spawned it, so the level
+is chosen here. The task class hints at what the work needs, reasoning work asks for `high`, code and
+research ask for `medium`, writing asks for `low` and light work asks for `off`. A call may name `thinking`
+for one task, `/lease thinking` sets a ceiling above all of them, and the target model's own supported
+levels decide the last step down. A level the model has no mapping for walks down to the nearest one it
+can serve and never up, so a child never out-thinks what was asked or what the human allowed. The dispatch
+line names the level the child runs at and marks it capped when something pulled it down.
 
 ### Leases
 
@@ -217,11 +226,13 @@ lists the models a child may run, plain `provider/id` strings or pi's scoped mod
 writes that key, while an absent key means every fleet box enabled and no api provider, so a child on an
 api model happens only when a human enabled it and pays for the tokens on purpose. `subagentProvider`
 names the runner children go through, and `/lease subagent_provider` writes the choice back to this file,
-so it survives a session. `childShortcut` names the chord that opens the children view, `alt+s` by default,
+so it survives a session. `subagentThinkingCap` is the ceiling a child may think at, `any` by default so
+nothing bounds an ask, `session` to cap at the level this session runs at, or a level name to cap there,
+and `/lease thinking` writes that key. `childShortcut` names the chord that opens the children view, `alt+s` by default,
 and a chord pi cannot name falls back to that default rather than binding nothing. Env overrides are
 `SLICE_OF_PI_PORT`, `SLICE_OF_PI_POLL_MS`, `SLICE_OF_PI_BIN`, `SLICE_OF_PI_LEASE_IDLE_MS`,
-`SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_CHILD_SHORTCUT`, `SLICE_OF_PI_ALLOW_TAILNET_LEASE` and
-`SLICE_OF_PI_SUBAGENT_ALLOW`, and an env value beats the file. The allowlist env reads `default` for
+`SLICE_OF_PI_SUBAGENT_PROVIDER`, `SLICE_OF_PI_THINKING_CAP`, `SLICE_OF_PI_CHILD_SHORTCUT`,
+`SLICE_OF_PI_ALLOW_TAILNET_LEASE` and `SLICE_OF_PI_SUBAGENT_ALLOW`, and an env value beats the file. The allowlist env reads `default` for
 today's fleet boxes with no api provider, or a comma list of `provider/id`, and a suite pins it the way it
 pins `SLICE_OF_PI_FLEET_KEY`, since its mock fleet is not in a human's saved list.
 

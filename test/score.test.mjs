@@ -39,6 +39,11 @@ import {
   claimRespected,
   saneName,
   snapLeaseIdleMin,
+  resolveChildLevel,
+  supportedLevels,
+  thinkingCapOf,
+  thinkingHint,
+  thinkingLevelOf,
 } from "../extension/scoring.ts";
 
 // model profile inference from id and name
@@ -509,6 +514,47 @@ assert.deepEqual(graceKeys(graced, () => true, 2_000, 1_000), ["srv-a/m"], "the 
     "plain pairs and pi's scoped model shape both read, junk drops",
   );
   assert.deepEqual(normalizeSubagentAllow([]), [], "an explicit empty list survives as empty");
+}
+
+// the thinking ladder, a child process inherits no level from its caller so the level is chosen here
+{
+  assert.equal(thinkingLevelOf("high"), "high", "a level name reads");
+  assert.equal(thinkingLevelOf("ultra"), undefined, "a name off the ladder is not a level");
+  assert.equal(thinkingCapOf("any"), "any", "no bound");
+  assert.equal(thinkingCapOf("session"), "session", "the caller's own level");
+  assert.equal(thinkingCapOf("medium"), "medium", "a named level caps");
+  assert.equal(thinkingCapOf("ultra"), "any", "an unrecognised cap falls back to no bound");
+  assert.equal(thinkingCapOf(undefined), "any", "absent config leaves no bound");
+  assert.equal(thinkingHint("reasoning"), "high", "reasoning work asks for the ceiling this fleet can serve");
+  assert.equal(thinkingHint("light"), "off", "light work asks for no thinking at all");
+
+  assert.deepEqual(supportedLevels({ reasoning: false }), ["off"], "a model without reasoning thinks only off");
+  assert.deepEqual(supportedLevels({ reasoning: true }), ["off", "minimal", "low", "medium", "high"], "xhigh and max need an explicit mapping to be real");
+  assert.deepEqual(supportedLevels({ reasoning: true, thinkingLevelMap: { high: "xhigh" } }), ["off", "minimal", "low", "medium", "high"], "a level mapped to another name stays a valid ask");
+  assert.deepEqual(supportedLevels({ reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } }).includes("xhigh"), true, "an explicit mapping makes xhigh real");
+  assert.deepEqual(supportedLevels({ reasoning: true, thinkingLevelMap: { medium: null } }), ["off", "minimal", "low", "high"], "a level mapped to null is dropped");
+
+  const REASONER = { reasoning: true };
+  const MAPPER = { reasoning: true, thinkingLevelMap: { high: "xhigh" } };
+  const FLAT = { reasoning: false };
+
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "any", model: REASONER }), { level: "high", asked: "high", clamped: false }, "no bound leaves an ask untouched");
+  assert.deepEqual(resolveChildLevel({ hint: thinkingHint("reasoning"), cap: "any", model: MAPPER }), { level: "high", asked: "high", clamped: false }, "the class hint fills in when nothing was asked");
+  assert.deepEqual(resolveChildLevel({ cap: "any", model: REASONER }), { clamped: false }, "nothing asked and nothing hinted means no flag at all");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "session", caller: "off", model: REASONER }), { level: "off", asked: "high", clamped: true }, "a session cap at off holds a child down");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "low", model: REASONER }), { level: "low", asked: "high", clamped: true }, "a named cap below the ask wins");
+  assert.deepEqual(resolveChildLevel({ ask: "medium", cap: "session", caller: "high", model: REASONER }), { level: "medium", asked: "medium", clamped: false }, "a session cap above the ask changes nothing");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "session", model: REASONER }), { level: "high", asked: "high", clamped: false }, "a session cap with no caller level bounds nothing");
+  assert.deepEqual(resolveChildLevel({ ask: "xhigh", cap: "any", model: MAPPER }), { level: "high", asked: "xhigh", clamped: true }, "an ask the model has no mapping for walks down, never up to max");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "any", model: FLAT }), { level: "off", asked: "high", clamped: true }, "a model without reasoning thinks off");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "any", model: {} }), { level: "high", asked: "high", clamped: false }, "a model we have not read yet keeps the ask and pi decides");
+  assert.deepEqual(resolveChildLevel({ ask: "high", cap: "low", model: {} }), { level: "low", asked: "high", clamped: true }, "an unknown model is still bound by the cap");
+  assert.deepEqual(
+    resolveChildLevel({ ask: "low", cap: "any", model: { reasoning: true, thinkingLevelMap: { low: null, minimal: null } } }),
+    { level: "off", asked: "low", clamped: true },
+    "a gap below the ask falls to the nearest level at or below it and never rounds up",
+  );
+  assert.deepEqual(resolveChildLevel({ ask: "ultra", hint: "medium", cap: "any", model: REASONER }), { level: "medium", asked: "medium", clamped: false }, "a typo in the argument never reaches the spawn, the hint wins");
 }
 
 console.log("score.test.mjs: all assertions passed");

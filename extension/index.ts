@@ -39,6 +39,11 @@ import {
   rankLine,
   rankFormulaText,
   rankTable,
+  resolveChildLevel,
+  supportedLevels,
+  thinkingCapOf,
+  thinkingHint,
+  thinkingLevelOf,
   subagentAllowed,
   normalizeSubagentAllow,
   samenessScore,
@@ -57,6 +62,9 @@ import {
   type ServerEvidence,
   type ServerIdentityInput,
   type TaskClass,
+  THINKING_LEVELS,
+  type ThinkingCap,
+  type ThinkingLevel,
 } from "./scoring.ts";
 import {
   SUITE_VERSION,
@@ -404,6 +412,8 @@ export function loadConfig(): {
   tattletale: TattleMode;
   // models a human allowed to run subagents, absent means fleet hosts only, see subagentAllowed
   subagentModels?: string[];
+  // the ceiling a child may think at, set with /lease thinking, any means no bound
+  subagentThinkingCap: ThinkingCap;
 } {
   let cfg: Record<string, unknown> = {};
   for (const file of [`${PKG_ID}.json`]) {
@@ -433,6 +443,9 @@ export function loadConfig(): {
     fleetKey: String(envOf("FLEET_KEY") ?? cfg.fleetKey ?? ""),
     // which runner children go through, native is plain pi, a foreign name must be a discovered provider
     subagentProvider: String(envOf("SUBAGENT_PROVIDER") ?? cfg.subagentProvider ?? NATIVE_PROVIDER),
+    // the ceiling a child may think at, session means this session's own level and a level name caps there,
+    // none is the default so an ask reaches the box, and an unrecognised value falls back to none
+    subagentThinkingCap: thinkingCapOf(envOf("THINKING_CAP") ?? cfg.subagentThinkingCap),
     // the chord that opens the children view, an unnameable chord falls back to alt+s
     childShortcut: chordOf(envOf("CHILD_SHORTCUT") ?? cfg.childShortcut),
     profiles: (cfg.fleetProfiles ?? {}) as Record<string, ProfileOverride>,
@@ -580,6 +593,8 @@ export default function (pi: ExtensionAPI) {
   let subagentAllow = cfg.subagentModels;
   let legacySubagents = false;
   let tattleMode: TattleMode = cfg.tattletale; // off, all or leased, the config file keeps the choice
+  // the ceiling children may think at, /lease thinking edits it and the config file keeps the choice
+  let thinkingCap: ThinkingCap = cfg.subagentThinkingCap;
   // foreign subagent plugins found at start, native is always in the list
   const providerModulesDir = join(homedir(), ".pi/agent/npm/node_modules");
   const foreignProviders = providerEntries(providerModulesDir);
@@ -2504,6 +2519,11 @@ export default function (pi: ExtensionAPI) {
               enum: ["auto", "reasoning", "code", "research", "writing", "light"],
               description: "What this task needs from a model, auto infers it from the text",
             },
+            thinking: {
+              type: "string",
+              enum: [...THINKING_LEVELS],
+              description: "How hard this child thinks, the /lease cap bounds it and the target model clamps it down",
+            },
           },
         },
       },
@@ -2520,6 +2540,11 @@ export default function (pi: ExtensionAPI) {
         type: "string",
         enum: ["auto", "reasoning", "code", "research", "writing", "light"],
         description: 'What the task needs from the remote model. "auto" (default) infers from the task text. reasoning → biggest/best-quant model wins; research/light → fastest idle slot wins; code/writing balance both. Locality: LAN slots outrank tailnet slots, weighted more for interactive/light tasks.',
+      },
+      thinking: {
+        type: "string",
+        enum: [...THINKING_LEVELS],
+        description: "How hard this child thinks, the /lease cap bounds it and the target model clamps it down",
       },
       model: { type: "string", description: "Pin a fleet model (provider, provider/id, or name substring). Must be idle and unclaimed." },
       cwd: { type: "string", description: "Working directory for the subagent (default: this session's cwd)" },
@@ -2595,6 +2620,9 @@ export default function (pi: ExtensionAPI) {
     code: number | null;
     status: "running" | "done";
     detached: boolean;
+    // the thinking level the child was told to run at, and whether a cap or the model's own support pulled it down
+    thinking?: ThinkingLevel;
+    thinkingClamped?: boolean;
     pid?: number;
     rediscovered?: boolean;
     runner: string;
@@ -2673,6 +2701,8 @@ export default function (pi: ExtensionAPI) {
           task: job.task,
           cwd: job.cwd,
           cls: job.cls,
+          thinking: job.thinking,
+          thinkingClamped: job.thinkingClamped,
           runner: job.runner,
         }),
       );
@@ -2826,6 +2856,9 @@ export default function (pi: ExtensionAPI) {
         task: typeof m.task === "string" ? m.task : "",
         cwd: typeof m.cwd === "string" ? m.cwd : process.cwd(),
         cls: classifyTaskText(typeof m.task === "string" ? m.task : ""),
+        // a manifest from an older build recorded no level, and an unknown level says nothing rather than guessing
+        thinking: thinkingLevelOf(m.thinking),
+        thinkingClamped: m.thinkingClamped === true,
         startedAt: typeof m.startedAt === "number" ? m.startedAt : Date.now(),
         out: "",
         err: "",
@@ -2977,9 +3010,19 @@ export default function (pi: ExtensionAPI) {
     cls: TaskClass,
     childSid: string,
     onUpdate?: (r: { content: { type: "text"; text: string }[]; details: unknown }) => void,
+    ask?: unknown,
   ): { job: ChildJob; done: Promise<{ text: string; code: number | null }> } {
     const bin = envOf("BIN") || "pi";
     const key = `${identityOf(model.provider)}/${model.id}`;
+    // a child inherits no level from us, so the level is chosen here, an ask from the tool first, then the class hint,
+    // then the /lease cap, and it only ever walks down since pi's own clamp would search upward past what we asked
+    const level = resolveChildLevel({
+      ask,
+      hint: thinkingHint(cls),
+      cap: thinkingCap,
+      caller: ctxRef?.thinkingLevel,
+      model: modelForKey(key) ?? {},
+    });
     const onHeld = Boolean(heldKey) && key === heldKey;
     // register before it starts, a peer must see through childSids that this child is ours and not a rival holder
     childKeys.set(childSid, key);
@@ -2999,6 +3042,8 @@ export default function (pi: ExtensionAPI) {
       code: null,
       status: "running",
       detached: false,
+      thinking: level.level,
+      thinkingClamped: level.clamped,
       runner: providerName,
       journal: createJournal(),
     };
@@ -3016,6 +3061,7 @@ export default function (pi: ExtensionAPI) {
       }
       // rpc mode keeps the channel open after the first prompt, so a running child can be steered
       const flags = ["--mode", "rpc", "--no-extensions", ...sessionArgs, "--model", `${model.provider}/${model.id}`];
+      if (level.level) flags.push("--thinking", level.level);
       // the runner is re-resolved at spawn so a package installed or fixed since session start reaches the child
       const provider = providerEntries(providerModulesDir).find((p) => p.name === providerName);
       if (provider) {
@@ -3739,6 +3785,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   // what a human or the model wants to know, which children are running and what finished unattended
+  // the level a child runs at, said only when it is known, since an adopted child from an older build has none
+  function thinkText(job: ChildJob, sep = " \u00b7 "): string {
+    if (!job.thinking) return "";
+    return `${sep}thinking ${job.thinking}${job.thinkingClamped ? " (capped)" : ""}`;
+  }
+
   function jobLines(): string[] {
     const all = [...childJobs.values()];
     const live = all.filter((j) => j.status === "running");
@@ -3747,10 +3799,11 @@ export default function (pi: ExtensionAPI) {
     lines.push(live.length ? `running (${live.length}):` : "running: none");
     for (const j of live)
       lines.push(
-        `  ${j.provider}/${j.modelId} \u00b7 class ${j.cls} \u00b7 runner ${j.runner} \u00b7 ${Math.round((Date.now() - j.startedAt) / 1000)}s \u00b7 ${j.detached ? "detached" : "awaited"} \u00b7 ${j.out.trim() ? "output so far" : "no output yet"}`,
+        `  ${j.provider}/${j.modelId} \u00b7 class ${j.cls}${thinkText(j)} \u00b7 runner ${j.runner} \u00b7 ${Math.round((Date.now() - j.startedAt) / 1000)}s \u00b7 ${j.detached ? "detached" : "awaited"} \u00b7 ${j.out.trim() ? "output so far" : "no output yet"}`,
       );
     lines.push(doneJobs.length ? `finished:` : "finished: none");
-    for (const j of doneJobs) lines.push(`  ${j.provider}/${j.modelId} \u00b7 runner ${j.runner} \u00b7 exit ${j.code ?? "ended"} \u00b7 ${j.task.slice(0, 60)}`);
+    for (const j of doneJobs)
+      lines.push(`  ${j.provider}/${j.modelId}${thinkText(j)} \u00b7 runner ${j.runner} \u00b7 exit ${j.code ?? "ended"} \u00b7 ${j.task.slice(0, 60)}`);
     return lines;
   }
 
@@ -3865,7 +3918,8 @@ export default function (pi: ExtensionAPI) {
     jobId?: string;
     total?: number;
     notRun?: number;
-    children?: { provider?: string; model?: string; taskClass?: string; running?: boolean; detached?: boolean; exit?: number | null; lastTool?: string; jobId?: string }[];
+    thinking?: string;
+    children?: { provider?: string; model?: string; taskClass?: string; thinking?: string; running?: boolean; detached?: boolean; exit?: number | null; lastTool?: string; jobId?: string }[];
   };
 
   pi.registerTool({
@@ -3875,7 +3929,7 @@ export default function (pi: ExtensionAPI) {
       [
         "Default to this for delegable work, free fleet capacity is wasted capacity and it is yours to spend.",
         "Runs one focused task to completion on an idle slot elsewhere in the tailscale cluster, a headless pi with full tools, and waits for its result. Several calls in one turn run at the same time on different boxes.",
-        "Leave the choice of box to the plugin or pin one with `model`. Candidates are ranked by performance for the task class, quant and size quality against measured tokens-per-second, reasoning favours the biggest best-quant model while research and light favour the fastest slot, then locality, same box over LAN over tailnet, weighted by live RTT. Set task_class or leave auto.",
+        "Leave the choice of box to the plugin or pin one with `model`. Candidates are ranked by performance for the task class, quant and size quality against measured tokens-per-second, reasoning favours the biggest best-quant model while research and light favour the fastest slot, then locality, same box over LAN over tailnet, weighted by live RTT. Set task_class or leave auto. A child thinks at the level the class hints at, so set `thinking` only when this one task needs more or less than that.",
         "Reach for it without being asked whenever a step is self-contained, slow, context-heavy or parallelisable, a research pass, log analysis, a test or lint run, a large grep or search, a build, drafting, a corpus summary, a second opinion from another model.",
         "Keep for yourself the work that needs this conversation, the decisions, the edits, the judgement about what the user asked, and anything you would have to re-explain at the cost of your own context.",
         "The child does NOT see this conversation, so make each task self-contained with explicit files, a goal, and the shape of the answer you want.",
@@ -3921,7 +3975,8 @@ export default function (pi: ExtensionAPI) {
           state = `exit ${d.exit ?? "?"}${d.elapsedMs !== undefined ? ` \u00b7 ${durOf(d.elapsedMs)}` : ""}`;
           color = d.exit === 0 ? "muted" : "error";
         }
-        const lines = [`${theme.fg("accent", head)} \u00b7 ${theme.fg("muted", `class ${d.taskClass ?? "?"}`)} \u00b7 ${theme.fg(color, state)}`];
+        const think = d.thinking ? ` \u00b7 thinking ${d.thinking}` : "";
+        const lines = [`${theme.fg("accent", head)} \u00b7 ${theme.fg("muted", `class ${d.taskClass ?? "?"}${think}`)} \u00b7 ${theme.fg(color, state)}`];
         const body = d.lines ?? [];
         if (body.length) {
           lines.push(theme.fg("borderMuted", "\u2500".repeat(24)));
@@ -3976,7 +4031,7 @@ export default function (pi: ExtensionAPI) {
         };
       }
       try {
-        const { job, done } = startChild(model, task, String(params.cwd ?? "") || ctx.cwd, cls, childSid, onUpdate);
+        const { job, done } = startChild(model, task, String(params.cwd ?? "") || ctx.cwd, cls, childSid, onUpdate, params.thinking);
         if (params.wait !== true) {
           detachChild(job, done);
           renderWidget();
@@ -3985,10 +4040,10 @@ export default function (pi: ExtensionAPI) {
             content: [
               {
                 type: "text",
-                text: `dispatched to ${model.provider}/${model.id} (task class ${cls}), job ${job.id}. Results arrive as a follow-up when it finishes, fleet_results prints what is in flight.`,
+                text: `dispatched to ${model.provider}/${model.id} (task class ${cls}${thinkText(job, ", ")}), job ${job.id}. Results arrive as a follow-up when it finishes, fleet_results prints what is in flight.`,
               },
             ],
-            details: { kind: "subagent", jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, detached: true },
+            details: { kind: "subagent", jobId: job.id, provider: model.provider, model: model.id, taskClass: cls, thinking: job.thinking, detached: true },
           };
         }
         const r = await waitOrRelease(done, job, Number(params.wait_seconds ?? 600) * 1000);
@@ -4003,7 +4058,7 @@ export default function (pi: ExtensionAPI) {
         if (r.gaveUp) {
           head = `ran ${model.provider}/${model.id} for ${Math.round(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000)}s, the wait released and the child is still running, check with fleet_results`;
         } else {
-          head = `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${rtt}${speed}${own ? " \u00b7 OWN SLOT" : ""}) \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]`;
+          head = `[subagent ${model.provider}/${model.id} exit=${r.code ?? "ended"} \u00b7 task class ${cls}${thinkText(job)} \u00b7 score ${chosen?.score ?? "?"} (${chosen?.kind}${rtt}${speed}${own ? " \u00b7 OWN SLOT" : ""}) \u00b7 ${durOf((job.finishedAt ?? Date.now()) - job.startedAt)}]`;
         }
         return {
           // a wait that released is not a failure, the child is still going and reports itself later
@@ -4016,6 +4071,8 @@ export default function (pi: ExtensionAPI) {
             cwd: params.cwd || ctx.cwd,
             exit: r.code,
             taskClass: cls,
+            thinking: job.thinking,
+            thinkingClamped: job.thinkingClamped,
             score: chosen?.score,
             locality: chosen?.kind,
             stillRunning: r.gaveUp === true,
@@ -4123,7 +4180,8 @@ export default function (pi: ExtensionAPI) {
               st = `exit ${c.exit ?? "?"}`;
               col = c.exit === 0 ? "muted" : "error";
             }
-            lines.push(`  ${theme.fg("muted", `${c.provider}/${c.model}`)} \u00b7 ${theme.fg("muted", c.taskClass ?? "?")} \u00b7 ${theme.fg(col, st)}`);
+            const think = c.thinking ? ` \u00b7 thinking ${c.thinking}` : "";
+            lines.push(`  ${theme.fg("muted", `${c.provider}/${c.model}`)} \u00b7 ${theme.fg("muted", `${c.taskClass ?? "?"}${think}`)} \u00b7 ${theme.fg(col, st)}`);
           }
         }
         return lines;
@@ -4138,7 +4196,7 @@ export default function (pi: ExtensionAPI) {
           details: undefined,
         };
       }
-      const tasks = (params.tasks ?? []) as Array<{ task?: string; cwd?: string; wait_seconds?: number; task_class?: string }>;
+      const tasks = (params.tasks ?? []) as Array<{ task?: string; cwd?: string; wait_seconds?: number; task_class?: string; thinking?: string }>;
       // picks run one at a time so each child lands on a different box, then they all run together
       const picked: Array<{ model: { provider: string; id: string }; key: string; q: (typeof tasks)[number]; cls: TaskClass; sid?: string }> = [];
       const skipped: Array<(typeof tasks)[number]> = [];
@@ -4161,13 +4219,14 @@ export default function (pi: ExtensionAPI) {
       }
       renderWidget();
       // the batch window aggregates every child's live state into one push, children report through startChild's onUpdate
-      const live = new Map<string, { provider: string; model: string; cls: TaskClass; startedAt: number; lastTool?: string }>();
+      const live = new Map<string, { provider: string; model: string; cls: TaskClass; thinking?: string; startedAt: number; lastTool?: string }>();
       const pushBatch = (): void => {
         if (!onUpdate) return;
         const children = [...live.values()].map((c) => ({
           provider: c.provider,
           model: c.model,
           taskClass: c.cls,
+          thinking: c.thinking,
           elapsedMs: Date.now() - c.startedAt,
           lastTool: c.lastTool,
         }));
@@ -4181,12 +4240,14 @@ export default function (pi: ExtensionAPI) {
         const childSid = `${self.sessionId}-child-${Date.now().toString(36)}-b${i}`;
         p.sid = childSid;
         live.set(childSid, { provider: m.provider, model: m.id, cls, startedAt: Date.now() });
+        // the ask rides the item, so one batch can hold a heavy pass and a light one at different levels
         const { job, done } = startChild(m, String(q.task ?? ""), String(q.cwd ?? "") || ctx.cwd, cls, childSid, (r) => {
           const entry = live.get(childSid);
+          if (entry) entry.thinking = job.thinking;
           const lastTool = (r.details as { lastTool?: string } | undefined)?.lastTool;
           if (entry && lastTool) entry.lastTool = lastTool;
           pushBatch();
-        });
+        }, q.thinking);
         if (params.wait !== true) {
           detachChild(job, done);
           return { m, cls, code: null, out: "", err: false, job };
@@ -4207,7 +4268,7 @@ export default function (pi: ExtensionAPI) {
       };
       try {
         const results = await Promise.all(picked.map((p, i) => runOne(p, i)));
-        const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "ended"} · ${r.cls}]\n${r.out.slice(0, 8000)}`);
+        const blocks = results.map((r) => `[${r.m.provider}/${r.m.id} exit=${r.code ?? "ended"} · ${r.cls}${thinkText(r.job)}]\n${r.out.slice(0, 8000)}`);
         if (skipped.length)
           blocks.push(
             `not run for want of a free slot, ${skipped.length} task(s):\n${skipped.map((q) => `  - ${String(q.task ?? "").slice(0, 200)}`).join("\n")}` + modeNote(),
@@ -4220,7 +4281,7 @@ export default function (pi: ExtensionAPI) {
                 type: "text",
                 text:
                   `${results.length} task(s) dispatched, ${skipped.length} not run\n\n` +
-                  results.map((r) => `  job ${r.job.id} on ${r.m.provider}/${r.m.id} (class ${r.cls})`).join("\n") +
+                  results.map((r) => `  job ${r.job.id} on ${r.m.provider}/${r.m.id} (class ${r.cls}${thinkText(r.job, ", ")})`).join("\n") +
                   (skipped.length ? "\n\n" + blocks.join("\n\n") : "") +
                   "\n\nResults arrive as follow-ups as each finishes, fleet_results prints what is in flight.",
               },
@@ -4265,6 +4326,7 @@ export default function (pi: ExtensionAPI) {
       enabled: leasingEnabled,
       subagents: subagentMode,
       subagentProvider: providerName,
+      subagentThinkingCap: thinkingCap,
       autoRelease,
       leaseIdleMin: Math.round(leaseIdleMs / 60_000),
     });
@@ -4549,6 +4611,34 @@ export default function (pi: ExtensionAPI) {
     renderWidget();
   }
 
+  const CAP_ANSWERS = ["any", "session", ...THINKING_LEVELS];
+
+  // one terse line, any is a note that nothing bounds a child rather than a claim that no child thinks
+  function capText(cap: ThinkingCap): string {
+    if (cap === "any") return "any, nothing bounds a child";
+    if (cap === "session") return "session, capped at this session's level";
+    return cap;
+  }
+
+  // the ceiling is one /lease answer, any leaves an ask untouched, session caps at this session's own level
+  function setThinkingCapFor(ctx: ExtensionCommandContext, raw: string): void {
+    const want = raw.trim().toLowerCase();
+    if (!want) {
+      ctx.ui.notify(`slice-of-pi: subagent thinking is ${capText(thinkingCap)}. available: ${CAP_ANSWERS.join(", ")}`, "info");
+      return;
+    }
+    const next = want === "any" || want === "session" ? want : thinkingLevelOf(want);
+    if (!next) {
+      ctx.ui.notify(`slice-of-pi: no thinking level named "${want}". available: ${CAP_ANSWERS.join(", ")}`, "error");
+      return;
+    }
+    thinkingCap = next;
+    saveConfigSetting("subagentThinkingCap", next);
+    persistFlags();
+    ctx.ui.notify(`slice-of-pi: subagent thinking is ${capText(next)}`, "info");
+    renderWidget();
+  }
+
   async function toggleLeaseFor(ctx: ExtensionCommandContext): Promise<LeaseResult> {
     const key = ctx.model ? modelKey(ctx.model) : "";
     // armed on this exact model releases it, otherwise claim the current model
@@ -4561,7 +4651,7 @@ export default function (pi: ExtensionAPI) {
   // there is no /ownslot, /autolease, /fleet or /subagent command, since /lease owns the flags, /models owns selection and /rank owns the fleet view
   pi.registerCommand("lease", {
     description:
-      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · tattletale [off|all|leased] · autolease [on|off|minutes] · queue <task> · dispatch <task> · subagent_provider [name] · children [kill <#>] · status",
+      "Session flags & fleet. Bare = menu (space toggles, esc closes). Args: set_lease [on|off|<provider/model>] · subagents [local|remote] · tattletale [off|all|leased] · autolease [on|off|minutes] · queue <task> · dispatch <task> · subagent_provider [name] · thinking [any|session|<level>] · children [kill <#>] · status",
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const raw = args.trim();
@@ -4603,6 +4693,10 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           ctx.ui.notify(`slice-of-pi: /lease tattletale takes off | all | leased — got "${tail}"`, "error");
+          return;
+        }
+        if (which === "thinking" || which === "thinkingcap") {
+          setThinkingCapFor(ctx, tail);
           return;
         }
         if (which === "subagent_provider" || which === "subagentprovider") {
@@ -4722,6 +4816,12 @@ export default function (pi: ExtensionAPI) {
             currentValue: providerName,
             values: providerList,
           },
+          {
+            id: "thinking",
+            label: "Subagent thinking:",
+            currentValue: thinkingCap,
+            values: CAP_ANSWERS,
+          },
           { id: "tattletale", label: "Tattletale reporting:", currentValue: tattleMode, values: ["all", "leased", "off"] },
           { id: "autolease", label: "Lease idle policy:", currentValue: autoRelease ? "timeout" : "retain", values: ["timeout", "retain"] },
           {
@@ -4761,6 +4861,8 @@ export default function (pi: ExtensionAPI) {
               setSubagentModeFor(ctx, newValue as SubagentMode);
             } else if (id === "subagent_provider") {
               setProviderFor(ctx, newValue);
+            } else if (id === "thinking") {
+              setThinkingCapFor(ctx, newValue);
             } else if (id === "tattletale") {
               setTattleFor(ctx, newValue as TattleMode);
             } else if (id === "autolease") {
@@ -5124,6 +5226,9 @@ ${r.text}`,
           if (stored === undefined && typeof e?.data?.ownSlot === "boolean") legacySubagents = true;
           const storedProvider = e?.data?.subagentProvider;
           if (typeof storedProvider === "string" && providerList.includes(storedProvider)) providerName = storedProvider;
+          // an entry written before the cap existed keeps the config file's choice, and an env override outranks it
+          const storedCap = envOf("THINKING_CAP") ?? e?.data?.subagentThinkingCap;
+          if (storedCap !== undefined) thinkingCap = thinkingCapOf(storedCap);
           // sessions written before auto-release existed default to on
           autoRelease = e?.data?.autoRelease !== false;
           // an env override is tuning or test intent and outranks the persisted choice

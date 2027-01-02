@@ -82,6 +82,8 @@ async function main() {
   // a fixed tailscale view with no peers, so the suite's identity evidence comes from the mock
   // servers' /props and never from whatever fleet runs on the machine executing the suite
   stubTailscale({ Self: { HostName: "stub-host" }, Peer: {} });
+  // a ceiling a human sets with /lease thinking, any is the default and session follows this session's own level
+  process.env.SLICE_OF_PI_THINKING_CAP = "low";
   const { default: factory } = await import("../extension/index.ts");
 
   const handlers = {};
@@ -319,6 +321,9 @@ const sent = [];
   assert.equal(dispatched.isError, false, `a detached dispatch returns a job: ${dispatched.content?.[0]?.text}`);
   assert.ok(dispatched.details?.jobId, "the call reports the job it started");
   assert.equal(dispatched.details?.detached, true, "and says the child is detached");
+  // a child inherits no level from this session, so the ceiling has to reach the spawn and the answer must name it
+  assert.equal(dispatched.details?.thinking, "low", "the reasoning hint is pulled down to the ceiling");
+  assert.match(dispatched.content[0].text, /thinking low \(capped\)/, "and the dispatch line says it was capped, got: " + dispatched.content[0].text);
   // the announce record is rebuilt on the poll tick, so read it once the child shows up
   const readAnnounce = () => readLease(announcePort);
   const deadline = Date.now() + 12000;

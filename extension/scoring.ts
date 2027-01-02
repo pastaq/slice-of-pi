@@ -735,6 +735,69 @@ export function clamp(x: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, x));
 }
 
+// THINKING LEVELS
+// pi's own ladder, and a child process inherits no level from its caller, so the level is chosen here
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+// a cap answer from /lease, no bound, the caller's own level, or one named level
+export type ThinkingCap = "any" | "session" | ThinkingLevel;
+
+// the hint table, a task class says what the work needs and the cap sets the ceiling above it
+const LEVEL_BY_CLASS: Record<TaskClass, ThinkingLevel> = { reasoning: "high", code: "medium", research: "medium", writing: "low", light: "off" };
+
+export function thinkingLevelOf(raw: unknown): ThinkingLevel | undefined {
+  return typeof raw === "string" && (THINKING_LEVELS as readonly string[]).includes(raw) ? (raw as ThinkingLevel) : undefined;
+}
+
+// an unrecognised cap falls back to any, the same way a config number that is not a number falls back
+export function thinkingCapOf(raw: unknown): ThinkingCap {
+  if (raw === "any" || raw === "session") return raw;
+  return thinkingLevelOf(raw) ?? "any";
+}
+
+export function thinkingHint(cls: TaskClass): ThinkingLevel {
+  return LEVEL_BY_CLASS[cls];
+}
+
+// supportedLevels mirrors pi-ai getSupportedThinkingLevels, a null map entry kills a level and
+// only an explicit mapping makes xhigh or max real
+export function supportedLevels(model: { reasoning?: boolean; thinkingLevelMap?: Record<string, string | null> }): ThinkingLevel[] {
+  if (!model.reasoning) return ["off"];
+  return THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null) return false;
+    if (level === "xhigh" || level === "max") return mapped !== undefined;
+    return true;
+  });
+}
+
+// resolveChildLevel walks down only, pi's own clamp searches upward first and can land above the ask,
+// so a ceiling has to be applied here. An unset level means no flag at all and pi's own default rules.
+export function resolveChildLevel(input: {
+  ask?: unknown;
+  hint?: unknown;
+  cap: ThinkingCap;
+  caller?: unknown;
+  model: { reasoning?: boolean; thinkingLevelMap?: Record<string, string | null> };
+}): { level?: ThinkingLevel; asked?: ThinkingLevel; clamped: boolean } {
+  const asked = thinkingLevelOf(input.ask) ?? thinkingLevelOf(input.hint);
+  if (!asked) return { clamped: false };
+  const ceiling = input.cap === "any" ? undefined : input.cap === "session" ? thinkingLevelOf(input.caller) : thinkingLevelOf(input.cap);
+  const wanted = ceiling && THINKING_LEVELS.indexOf(asked) > THINKING_LEVELS.indexOf(ceiling) ? ceiling : asked;
+  // a registry entry that says nothing about reasoning has no known capability, so only the cap applies
+  // and pi decides, since guessing off there would silence a model we simply have not read yet
+  if (typeof input.model?.reasoning !== "boolean") return { level: wanted, asked, clamped: wanted !== asked };
+  const supported = supportedLevels(input.model);
+  if (supported.includes(wanted)) return { level: wanted, asked, clamped: wanted !== asked };
+  const floor = THINKING_LEVELS.indexOf(wanted);
+  for (let i = floor - 1; i >= 0; i--) {
+    const candidate = THINKING_LEVELS[i];
+    if (supported.includes(candidate)) return { level: candidate, asked, clamped: true };
+  }
+  return { level: supported[0] ?? "off", asked, clamped: true };
+}
+
 // LEASE IDLE POLICY
 // a lease is exclusive, but a session that is not using its box must not hold it hostage
 // an idle session's agent cannot flip anything since no turn is running to notice, so the signal is a timestamp
